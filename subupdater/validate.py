@@ -67,9 +67,7 @@ def check_conservation(
     errors: list[str] = []
     for ident in sorted(set(before) | set(after)):
         if before[ident] != after[ident]:
-            errors.append(
-                f"cargo {ident}: campaign has {before[ident]}, result has {after[ident]}"
-            )
+            errors.append(f"cargo {ident}: campaign has {before[ident]}, result has {after[ident]}")
     return errors
 
 

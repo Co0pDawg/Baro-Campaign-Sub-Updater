@@ -12,6 +12,7 @@ class Report:
 
     mode: str = "two-way"
     base_note: str = ""
+    up_to_date: bool = False
     inputs: dict[str, Counter[str]] = field(default_factory=dict)
     added: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
@@ -32,6 +33,8 @@ class Report:
         lines: list[str] = [f"Sub update report ({self.mode} merge)"]
         if self.base_note:
             lines.append(f"Base: {self.base_note}")
+        if self.up_to_date:
+            lines.append("Status: already up to date with this design (base equals new)")
         lines.append("")
         lines.append("Input counts:")
         for name, counts in self.inputs.items():

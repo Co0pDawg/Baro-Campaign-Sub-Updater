@@ -67,10 +67,16 @@ settings overrides these.
 - `--sub` is needed when the save holds several subs (every sub you own is in the save).
 - `--apply` refuses while the game is running, backs the save up to
   `<save>.before-sub-update-<date_time>.save`, checks the save hasn't changed since it was read,
-  writes it atomically and checks the written file.
+  writes it atomically and checks the written file. When it can't tell whether the game is running
+  (the process list can't be read), it refuses unless you close the game and add `--assume-closed`.
 - `--report <file>` also writes the report to a file.
 - `--drop-unmatched` also removes attachable items that are in the campaign but not in the new
   design (by default they are kept, see below).
+- `--keep-player-wires` (two-way) keeps every campaign wire the new design lacks, as long as an item
+  it connects is still there (by default only wires to items you placed are kept, see below).
+- `--force` merges even when the new sub doesn't look like the campaign's: by default the tool stops
+  when less than half of the campaign's hull layout (walls, hulls, gaps, waypoints) is in the new sub.
+- Save files whose entry names could point outside the save folder (`..`, `/`, `\`, `:`) are refused.
 - `merge --campaign <sub> --new <sub> [--base <sub>] --out <file>` does the same merge on bare `.sub`
   or XML files. The output is gzipped when `--out` ends in `.sub`, plain XML otherwise.
 
@@ -92,9 +98,15 @@ Most players have no base: Steam replaces the Workshop copy when the sub updates
 2. **The stored base.** After a successful `--apply`, the tool stores the new design as
    `<save>.subupdater/<sub>.sub`, so the next update has a base.
 3. **Automatic choice.** Without `--base`, the tool looks at the stored base and at the snapshots of
-   the same sub, scores each by how much of your campaign's design it contains, and uses the best
-   one scoring at least 98% (skipping a copy identical to the new design). The report says which
-   base it used, or "no base found: two-way merge". `--base none` forces a two-way merge.
+   the same sub, scores each by how closely it matches your campaign's design (the lower of the share
+   of the campaign found in it and the share of it found in the campaign, leaving out attachable
+   items), and uses the best one scoring at least 98%; on a tie the stored base wins, then the oldest
+   snapshot. The report says which base it used, or "no base found: two-way merge". `--base none`
+   forces a two-way merge.
+4. **Already up to date.** When the chosen base is identical to the new design, the merge changes
+   nothing and the report says "already up to date with this design". Running an applied update again
+   is therefore safe. A snapshot taken only after the update (with no older one) also counts as
+   identical, so take snapshots before you update.
 
 You can also give a base by hand with `--base <old.sub>`: an old copy from
 `WorkshopMods/Installed/<id>` before it updates, or one from the sub's git history.
@@ -103,14 +115,20 @@ You can also give a base by hand with `--base <old.sub>`: an old copy from
 
 - Without a base, "the designer removed this item" looks the same as "the player added this item".
   A campaign item that isn't in the new design is kept when you could have placed it (an attachable
-  item, or a wire) or when something kept still points at it (for example a core a machine spawned
-  and linked to itself); it is listed as "kept" with the reason. Other campaign items that aren't in
-  the new design are removed, and their contents go to crates. With a base, an item the base doesn't
-  have is always kept, and one the designer removed is removed.
+  item) or when something kept still points at it (for example a core a machine spawned and linked
+  to itself); it is listed as "kept" with the reason. Other campaign items that aren't in the new
+  design are removed, and their contents go to crates. With a base, an item the base doesn't have is
+  always kept, and one the designer removed is removed.
+- Wires are decided after items. A wire left with nothing to connect is removed in every mode.
+  Without a base, a campaign wire the new design lacks is removed when both its ends are items the
+  new design also has (the designer rewired them), and kept when it connects an item you placed.
 - Without a base, the new design's settings win on every matched item, except campaign state (damage,
-  charge, water, switch and door states, swaps, signal and memory values, and anything an upgrade
-  changed). Settings you changed in play that aren't campaign state, such as a label's text, go back
-  to the designer's.
+  charge, water, switch states, purchased swaps, and anything an upgrade changed) and soft state:
+  values you or signals change in play but a designer also sets (door messages, recharge speeds,
+  planter water, signal and memory component values), which keep the campaign's. With a base, soft
+  state takes the designer's value only where the designer changed it. Other settings you changed in
+  play, such as a label's text, go back to the designer's.
+- Item tags are merged as a set: tags mods or play added stay, and the designer's new tags are added.
 - Links between items (`linked`) are merged: the campaign keeps its own links and gains the
   designer's new ones.
 - An attachable item you removed comes back only if the designer still has it.
@@ -118,6 +136,8 @@ You can also give a base by hand with `--base <old.sub>`: an old copy from
   labels). With the same layout the campaign's box stays, memory included, and the designer's
   component settings apply; with a different layout the designer's box replaces it, which resets the
   values its memory components learned in play.
+- An item the designer moved is matched only within 600 units, unless it is the only one of its kind
+  missing on each side; otherwise it counts as removed and added.
 
 ## Report
 

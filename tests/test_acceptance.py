@@ -19,13 +19,17 @@ from pathlib import Path
 from subupdater import cli, container, subxml
 from subupdater import model as m
 from subupdater.match import match
-from subupdater.state import is_state_attribute, is_state_child
+from subupdater.state import is_soft_state, is_state_attribute, is_state_child
 
 ACCEPT_DIR = os.environ.get("SUBUPDATER_ACCEPT_DIR")
 
 
-def _design_attrs(el: ET.Element) -> dict[str, str]:
-    """Return an element subtree's design attributes as path -> value."""
+def _design_attrs(el: ET.Element, soft: set[str] | None = None) -> dict[str, str]:
+    """Return an element subtree's design attributes as path -> value.
+
+    Soft state is left out, unless `soft` is given: then it is included and its
+    paths are added to `soft`.
+    """
     result: dict[str, str] = {}
 
     def walk(node: ET.Element, path: str) -> None:
@@ -37,6 +41,10 @@ def _design_attrs(el: ET.Element) -> dict[str, str]:
                 or subxml.is_ref_attribute(el, name)
             ):
                 continue
+            if is_soft_state(node.tag, name):
+                if soft is None:
+                    continue
+                soft.add(f"{path}@{name}")
             if name in ("Tags", "items"):
                 value = ",".join(sorted(value.split(",")))
             result[f"{path}@{name}"] = value
@@ -91,7 +99,9 @@ def compare_design(result: ET.Element, expected: ET.Element) -> dict[str, Counte
     return diffs
 
 
-def missed_designer_changes(result: ET.Element, base: ET.Element, new: ET.Element) -> Counter[str]:
+def missed_designer_changes(
+    result: ET.Element, base: ET.Element, new: ET.Element
+) -> tuple[Counter[str], Counter[str]]:
     """Count designer changes (base -> new) that the result does not carry.
 
     Args:
@@ -101,23 +111,27 @@ def missed_designer_changes(result: ET.Element, base: ET.Element, new: ET.Elemen
 
     Returns:
         "tag attribute path" -> count, for matched entities whose design
-        attribute differs between base and new but not as new has it in the result.
+        attribute differs between base and new but not as new has it in the
+        result: other attributes, then soft state.
     """
     res, bas, nw = m.SubModel.build(result), m.SubModel.build(base), m.SubModel.build(new)
     bn = match(bas, nw)
     rn = match(res, nw)
     missed: Counter[str] = Counter()
+    missed_soft: Counter[str] = Counter()
     for b_id, n_id in bn.a_to_b.items():
         r_id = rn.b_to_a.get(n_id)
         if r_id is None:
             continue
-        b_attrs = _design_attrs(bas.by_id[b_id])
-        n_attrs = _design_attrs(nw.by_id[n_id])
-        r_attrs = _design_attrs(res.by_id[r_id])
+        soft: set[str] = set()
+        b_attrs = _design_attrs(bas.by_id[b_id], soft)
+        n_attrs = _design_attrs(nw.by_id[n_id], soft)
+        r_attrs = _design_attrs(res.by_id[r_id], soft)
         for key in set(b_attrs) | set(n_attrs):
             if b_attrs.get(key) != n_attrs.get(key) and r_attrs.get(key) != n_attrs.get(key):
-                missed[f"{nw.by_id[n_id].tag} {_strip_ordinals(key.split('/', 1)[-1])}"] += 1
-    return missed
+                name = f"{nw.by_id[n_id].tag} {_strip_ordinals(key.split('/', 1)[-1])}"
+                (missed_soft if key in soft else missed)[name] += 1
+    return missed, missed_soft
 
 
 def _strip_ordinals(path: str) -> str:
@@ -179,13 +193,16 @@ class TestAcceptance(unittest.TestCase):
             print(f"{category}: {sum(counts.values())}")
             for name, n in counts.most_common():
                 print(f"    {name} x{n}")
-        missed = missed_designer_changes(
+        missed, missed_soft = missed_designer_changes(
             result,
             subxml.load_sub_file(folder / "base.sub"),
             subxml.load_sub_file(folder / "new.sub"),
         )
         print(f"designer setting changes (base -> new) not in the result: {sum(missed.values())}")
         for name, n in missed.most_common():
+            print(f"    {name} x{n}")
+        print(f"soft-state designer changes not in the result: {sum(missed_soft.values())}")
+        for name, n in missed_soft.most_common():
             print(f"    {name} x{n}")
         camp_model = m.SubModel.build(campaign)
         camp_cargo = camp_model.cargo_identifiers()
@@ -210,6 +227,7 @@ class TestAcceptance(unittest.TestCase):
         line = next(x for x in self.report.splitlines() if x.startswith("Base:"))
         print(line.replace(str(Path(tempfile.gettempdir())), "<tmp>"))
         self.assertIn("snapshots", line)
+        self.assertNotIn("already up to date", self.report)
 
     def test_two_way(self) -> None:
         """Two-way merge (no base), the main path for most players."""

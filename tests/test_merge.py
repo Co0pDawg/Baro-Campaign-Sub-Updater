@@ -46,9 +46,12 @@ def run(
     new: ET.Element,
     base: ET.Element | None = None,
     drop: bool = False,
+    keep_player_wires: bool = False,
+    force: bool = False,
 ) -> MergeResult:
     """Merge and return the result."""
-    return merge(camp, new, base, MergeOptions(drop_unmatched=drop))
+    options = MergeOptions(drop_unmatched=drop, keep_player_wires=keep_player_wires, force=force)
+    return merge(camp, new, base, options)
 
 
 def link_ws(item: ET.Element, pin: str) -> list[int]:
@@ -109,8 +112,10 @@ class TestThreeWay(unittest.TestCase):
         for tank in f.by_ident(result.root, "oxygentank"):
             self.assertEqual(subxml.centre_of(tank), (50.0, 50.0))
         self.assertEqual(result.report.leftovers["oxygentank"], 2)
-        self.assertEqual(validate.check_conservation(result.root, SubModel.build(campaign()),
-                                                     result.crate_ids), [])
+        self.assertEqual(
+            validate.check_conservation(result.root, SubModel.build(campaign()), result.crate_ids),
+            [],
+        )
 
     def test_player_added_kept_and_player_removed_stays_removed(self) -> None:
         player_lamp = f.item(300, "walllamp", "20,90,10,10")
@@ -160,10 +165,19 @@ class TestThreeWay(unittest.TestCase):
     def test_designer_removed_wire_is_unlinked(self) -> None:
         new = f.design(0, wire_identifier="bluewire")
         new = [e for e in new if 'identifier="bluewire"' not in e]
-        new[4] = f.item(5, "junctionbox", "100,90,20,20",
-                        f.panel([("input", "power_in", []), ("output", "power_out", [])]))
-        new[5] = f.item(6, "battery", "200,90,20,20", '<PowerContainer Capacity="100" />'
-                        + f.panel([("input", "power_in", []), ("output", "power_out", [])]))
+        new[4] = f.item(
+            5,
+            "junctionbox",
+            "100,90,20,20",
+            f.panel([("input", "power_in", []), ("output", "power_out", [])]),
+        )
+        new[5] = f.item(
+            6,
+            "battery",
+            "200,90,20,20",
+            '<PowerContainer Capacity="100" />'
+            + f.panel([("input", "power_in", []), ("output", "power_out", [])]),
+        )
         result = run(campaign(), f.sub(*new), f.sub(*f.design(500)))
         self.assertEqual(f.by_ident(result.root, "bluewire"), [])
         self.assertEqual(link_ws(f.one(result.root, "junctionbox"), "power_in"), [])
@@ -177,8 +191,9 @@ class TestThreeWay(unittest.TestCase):
     def test_in_base_removed_by_designer_dropped(self) -> None:
         core_c = f.fixed(301, "reactorcore", "65,85,4,4")
         core_b = f.fixed(509, "reactorcore", "65,85,4,4")
-        result = run(campaign(extra=[core_c]), f.sub(*f.design(0)),
-                     f.sub(*f.design(500, extra=[core_b])))
+        result = run(
+            campaign(extra=[core_c]), f.sub(*f.design(0)), f.sub(*f.design(500, extra=[core_b]))
+        )
         self.assertEqual(f.by_ident(result.root, "reactorcore"), [])
 
     def test_designer_stock_is_not_imported(self) -> None:
@@ -211,21 +226,21 @@ def circuit_box(o: int, component: str) -> list[str]:
     return [
         f.item(o + 30, "circuitbox", "120,90,16,16", box_inner),
         f.cargo(o + 31, component),
-        f.cargo(o + 32, "redwire"),
+        f.wire(o + 32, "redwire"),
     ]
 
 
-def logic_box(o: int, value: str, timeframe: str, position: str = "1,1") -> list[str]:
+def logic_box(
+    o: int, value: str, timeframe: str, position: str = "1,1", wire_target: str = "1"
+) -> list[str]:
     """Return a circuit box (ID o+40) with a memory and an OR component, in Component order."""
     box_inner = (
-        f.contained([[o + 41], [o + 42]], 4)
-        + f.contained([], 2)
-        + '<CircuitBox Locked="False">'
+        f.contained([[o + 41], [o + 42]], 4) + f.contained([], 2) + '<CircuitBox Locked="False">'
         '<InputNode pos="0,0"><ConnectionLabelOverride name="signal_in0" value="IN" /></InputNode>'
         f'<Component id="0" position="{position}" backingitemid="0,0" usedresource="fpgacircuit" />'
         '<Component id="1" position="5,5" backingitemid="1,0" usedresource="fpgacircuit" />'
         '<Wire id="0" backingitemid="" prefab="redwire"><From name="signal_out" target="0" />'
-        '<To name="signal_in1" target="1" /></Wire></CircuitBox>'
+        f'<To name="signal_in1" target="{wire_target}" /></Wire></CircuitBox>'
     )
     return [
         f.item(o + 40, "circuitbox", "140,90,16,16", box_inner),
@@ -253,8 +268,9 @@ class TestCircuitBox(unittest.TestCase):
         self.assertEqual(f.by_ident(result.root, "andcomponent"), [])
         comp = f.one(result.root, "orcomponent")
         first = box.findall("ItemContainer")[0]
-        self.assertEqual(subxml.parse_contained(first.get("contained"))[0],
-                         [subxml.entity_id(comp)])
+        self.assertEqual(
+            subxml.parse_contained(first.get("contained"))[0], [subxml.entity_id(comp)]
+        )
         self.assertGreater(subxml.entity_id(comp), 201)
         cbox = box.find("CircuitBox")
         assert cbox is not None
@@ -262,6 +278,9 @@ class TestCircuitBox(unittest.TestCase):
         self.assertLess(tags.index("Component"), tags.index("Wire"))
         self.assertEqual(validate.check_circuit_box_order(result.root), [])
         self.assertEqual(len(result.report.boxes_replaced), 1)
+        inner_wire = f.one(result.root, "redwire")  # box wires have no pin links
+        wires = subxml.parse_contained(box.findall("ItemContainer")[1].get("contained"))
+        self.assertEqual(wires[0], [subxml.entity_id(inner_wire)])
 
     def test_unchanged_box_kept(self) -> None:
         camp = campaign(extra=circuit_box(100, "andcomponent"))
@@ -330,8 +349,9 @@ class TestTwoWay(unittest.TestCase):
         result = run(campaign(extra=[reactor_c, core]), f.sub(*f.design(0, extra=[reactor_n])))
         self.assertEqual(f.one(result.root, "reactorcore").get("ID"), "301")
         self.assertEqual(f.one(result.root, "reactor").get("linked"), "301")
-        self.assertTrue(any("reactorcore" in k and "referenced by" in k
-                            for k in result.report.player_kept))
+        self.assertTrue(
+            any("reactorcore" in k and "referenced by" in k for k in result.report.player_kept)
+        )
 
     def test_two_way_linked_keeps_campaign_links_and_adds_new(self) -> None:
         camp = campaign(extra=[f.item(300, "lamp", "150,90,10,10", linked="106")])
@@ -370,17 +390,6 @@ class TestTwoWay(unittest.TestCase):
         result = run(campaign(extra=extra), f.sub(*f.design(0)), drop=True)
         self.assertEqual(f.by_ident(result.root, "walllamp"), [])
         self.assertEqual(len(result.report.unmatched_dropped), 1)
-
-    def test_campaign_only_wire_kept(self) -> None:
-        camp = campaign()
-        # A second campaign wire on the junction box's free pin.
-        jb = f.one(camp, "junctionbox")
-        out_pin = next(p for p in subxml.pins(jb) if p.get("name") == "power_out")
-        ET.SubElement(out_pin, "link", {"w": "400", "i": "0"})
-        camp.append(ET.fromstring(f.wire(400, "orangewire")))
-        result = run(camp, f.sub(*f.design(0)))
-        self.assertEqual(f.one(result.root, "orangewire").get("ID"), "400")
-        self.assertEqual(link_ws(f.one(result.root, "junctionbox"), "power_out"), [400])
 
     def test_campaign_only_structure_dropped(self) -> None:
         for base in (None, f.sub(*f.design(500))):
@@ -480,6 +489,262 @@ class TestRefusalsAndLimits(unittest.TestCase):
         self.assertEqual(result.root.get("checkval"), "1")
         self.assertEqual(result.root.get("lowfuel"), "false")
         self.assertEqual(result.root.get("price"), "500")
+
+
+def add_link(root: ET.Element, ident: str, pin: str, wire_id: int, end: int) -> None:
+    """Link a wire to the pin of the only item with an identifier."""
+    target = next(p for p in subxml.pins(f.one(root, ident)) if p.get("name") == pin)
+    ET.SubElement(target, "link", {"w": str(wire_id), "i": str(end)})
+
+
+def wired_lamp(i: int, rect: str, wire_id: int | None, end: int = 1) -> str:
+    """Return a player-attachable lamp with a power_in pin, linked to a wire when given."""
+    links = [(wire_id, end)] if wire_id is not None else []
+    return f.item(i, "walllamp", rect, f.panel([("input", "power_in", links)]))
+
+
+class TestWires(unittest.TestCase):
+    """One wire rule in every mode (decided after items)."""
+
+    def _stale(self) -> ET.Element:
+        camp = campaign()
+        add_link(camp, "junctionbox", "power_out", 400, 0)
+        add_link(camp, "battery", "power_in", 400, 1)
+        camp.append(ET.fromstring(f.wire(400, "orangewire")))
+        return camp
+
+    def test_two_way_wire_between_matched_design_items_dropped(self) -> None:
+        result = run(self._stale(), f.sub(*f.design(0)))
+        self.assertEqual(f.by_ident(result.root, "orangewire"), [])
+        self.assertEqual(link_ws(f.one(result.root, "junctionbox"), "power_out"), [])
+        self.assertEqual(link_ws(f.one(result.root, "battery"), "power_in"), [])
+        self.assertTrue(any("wire not in new design" in r for r in result.report.removed))
+
+    def test_keep_player_wires_keeps_it(self) -> None:
+        result = run(self._stale(), f.sub(*f.design(0)), keep_player_wires=True)
+        self.assertEqual(f.one(result.root, "orangewire").get("ID"), "400")
+        self.assertEqual(link_ws(f.one(result.root, "junctionbox"), "power_out"), [400])
+
+    def test_two_way_wire_to_player_placed_item_kept(self) -> None:
+        camp = campaign(extra=[wired_lamp(300, "20,90,10,10", 400)])
+        add_link(camp, "junctionbox", "power_out", 400, 0)
+        camp.append(ET.fromstring(f.wire(400, "orangewire")))
+        result = run(camp, f.sub(*f.design(0)))
+        self.assertEqual(f.one(result.root, "orangewire").get("ID"), "400")
+        self.assertEqual(link_ws(f.one(result.root, "walllamp"), "power_in"), [400])
+        self.assertEqual(link_ws(f.one(result.root, "junctionbox"), "power_out"), [400])
+
+    def test_wire_with_no_surviving_end_dropped_every_mode(self) -> None:
+        def pumps(o: int, wire_id: int | None) -> list[str]:
+            out = [(wire_id, 0)] if wire_id is not None else []
+            into = [(wire_id, 1)] if wire_id is not None else []
+            return [
+                f.fixed(o + 300, "pump", "300,90,20,20", f.panel([("output", "signal_out", out)])),
+                f.fixed(o + 301, "pump2", "340,90,20,20", f.panel([("input", "signal_in", into)])),
+            ]
+
+        camp = campaign(extra=[*pumps(0, 350), f.wire(350)])
+        bases = {
+            "two-way": None,
+            "base has pumps and wire": f.sub(*f.design(500, extra=[*pumps(500, 850), f.wire(850)])),
+            "base has pumps only": f.sub(*f.design(500, extra=pumps(500, None))),
+        }
+        for label, base in bases.items():
+            with self.subTest(label):
+                result = run(camp, f.sub(*f.design(0)), base)
+                self.assertEqual([e for e in result.root if e.get("ID") == "350"], [])
+                self.assertEqual(f.by_ident(result.root, "pump"), [])
+                self.assertTrue(
+                    any("bluewire" in r and "no surviving end" in r for r in result.report.removed)
+                )
+
+    def test_imported_wire_with_no_surviving_end_not_imported(self) -> None:
+        def lamps(o: int, wire_id: int | None) -> list[str]:
+            return [
+                wired_lamp(o + 20, "20,90,10,10", wire_id, 0),
+                wired_lamp(o + 21, "40,90,10,10", wire_id, 1),
+            ]
+
+        new = f.sub(*f.design(0, extra=[*lamps(0, 22), f.wire(22, "orangewire")]))
+        base = f.sub(*f.design(500, extra=lamps(500, None)))
+        result = run(campaign(), new, base)  # the player removed both lamps
+        self.assertEqual(f.by_ident(result.root, "orangewire"), [])
+        self.assertEqual(f.by_ident(result.root, "walllamp"), [])
+        self.assertTrue(
+            any("orangewire" in r and "not imported" in r for r in result.report.removed)
+        )
+        self.assertEqual(result.report.added, [])
+
+    def test_wire_whose_pins_the_designer_removed_is_dropped(self) -> None:
+        def with_signal_pins(root: ET.Element, wire_id: int | None) -> ET.Element:
+            for ident, tag, name, end in (
+                ("junctionbox", "output", "signal_out", 0),
+                ("battery", "input", "signal_in", 1),
+            ):
+                panel = f.one(root, ident).find("ConnectionPanel")
+                assert panel is not None
+                pin = ET.SubElement(panel, tag, {"name": name})
+                if wire_id is not None:
+                    ET.SubElement(pin, "link", {"w": str(wire_id), "i": str(end)})
+            return root
+
+        camp = with_signal_pins(campaign(), 400)
+        camp.append(ET.fromstring(f.wire(400, "orangewire")))  # added in the campaign
+        base = with_signal_pins(f.sub(*f.design(500)), None)
+        result = run(camp, f.sub(*f.design(0)), base)  # the designer removed both pins
+        self.assertEqual(f.by_ident(result.root, "orangewire"), [])
+        self.assertTrue(any("lost all its links" in r for r in result.report.removed))
+
+
+def pump(i: int, ident: str, inner: str = "", **attrs: str) -> str:
+    """Return a fixed pump item at one place."""
+    return f.fixed(i, ident, "300,90,20,20", inner, **attrs)
+
+
+class TestSwapsAndSoftState(unittest.TestCase):
+    """Purchased swaps, soft state and tags."""
+
+    def test_purchased_swap_kept_every_mode(self) -> None:
+        swap = '<PreviousSwapState identifier="smallpump" />'
+        camp = campaign(extra=[pump(300, "bigpump", swap, purchasednewswap="True")])
+        new = f.sub(*f.design(0, extra=[pump(30, "smallpump")]))
+        base = f.sub(*f.design(500, extra=[pump(530, "smallpump")]))
+        for b in (None, base):
+            with self.subTest(three_way=b is not None):
+                result = run(camp, new, b)
+                pumps = [e for e in result.root if "pump" in e.get("identifier", "")]
+                self.assertEqual(
+                    [(e.get("ID"), e.get("identifier")) for e in pumps], [("300", "bigpump")]
+                )
+                self.assertEqual(pumps[0].get("purchasednewswap"), "True")
+                self.assertIsNotNone(pumps[0].find("PreviousSwapState"))
+
+    def test_soft_state(self) -> None:
+        def door(i: int, msg: str, recharge: str) -> str:
+            inner = f'<Door Msg="{msg}" /><PowerContainer RechargeSpeed="{recharge}" />'
+            return f.fixed(i, "door", "60,90,10,40", inner)
+
+        camp = campaign(extra=[door(300, "player", "50")])
+        cases = [
+            ("two-way keeps the campaign's", None, "designer", "player", "50"),
+            ("three-way, designer changed", "base", "designer", "designer", "10"),
+            ("three-way, designer unchanged", "base", "base", "player", "50"),
+        ]
+        for label, base_msg, new_msg, want_msg, want_speed in cases:
+            with self.subTest(label):
+                new_speed = "10" if new_msg == "designer" else "20"
+                new = f.sub(*f.design(0, extra=[door(30, new_msg, new_speed)]))
+                base = None
+                if base_msg is not None:
+                    base = f.sub(*f.design(500, extra=[door(530, base_msg, "20")]))
+                out = f.one(run(camp, new, base).root, "door")
+                self.assertEqual(out.find("Door").get("Msg"), want_msg)  # type: ignore[union-attr]
+                speed = out.find("PowerContainer").get("RechargeSpeed")  # type: ignore[union-attr]
+                self.assertEqual(speed, want_speed)
+
+    def test_tags_merged_as_a_set(self) -> None:
+        camp = campaign(extra=[pump(300, "pump", Tags="a,b,mod:x")])
+        two = run(camp, f.sub(*f.design(0, extra=[pump(30, "pump", Tags="b,a,c")])))
+        self.assertEqual(f.one(two.root, "pump").get("Tags"), "a,b,mod:x,c")
+        three = run(
+            camp,
+            f.sub(*f.design(0, extra=[pump(30, "pump", Tags="a,c")])),
+            f.sub(*f.design(500, extra=[pump(530, "pump", Tags="a,b")])),
+        )
+        self.assertEqual(f.one(three.root, "pump").get("Tags"), "a,mod:x,c")
+
+
+class TestMoveLimit(unittest.TestCase):
+    """Moves pair only near items, or a lone unmatched instance on each side."""
+
+    def test_far_player_item_not_consumed(self) -> None:
+        camp = campaign(extra=[f.item(300, "lamp", "2000,90,10,10")])
+        new_lamps = [f.item(9, "lamp", "100,90,10,10"), f.item(10, "lamp", "200,90,10,10")]
+        result = run(camp, f.sub(*f.design(0, extra=new_lamps)))
+        rects = sorted(e.get("rect", "") for e in f.by_ident(result.root, "lamp"))
+        self.assertEqual(rects, ["100,90,10,10", "200,90,10,10", "2000,90,10,10"])
+        self.assertEqual(f.by_ident(result.root, "lamp")[0].get("rect"), "2000,90,10,10")
+        self.assertEqual(result.report.moved, [])
+
+    def test_lone_instance_on_each_side_pairs_at_any_distance(self) -> None:
+        camp = campaign(extra=[f.item(300, "lamp", "2000,90,10,10")])
+        result = run(camp, f.sub(*f.design(0, extra=[f.item(9, "lamp", "100,90,10,10")])))
+        self.assertEqual(
+            [(e.get("ID"), e.get("rect")) for e in f.by_ident(result.root, "lamp")],
+            [("300", "100,90,10,10")],
+        )
+
+
+class TestWrongSub(unittest.TestCase):
+    """A new sub whose hull layout does not match is refused unless forced."""
+
+    def test_wrong_sub_refused_unless_forced(self) -> None:
+        other = f.sub(
+            f.hull(1, "0,500,400,100"),
+            f.waypoint(2, 900, 900, "Cargo"),
+            f.waypoint(3, 150, 50),
+            f.wall(4, "0,500,10,100"),
+        )
+        msg = r"doesn't look like this campaign's sub \(25% of the hull layout matches\)"
+        with self.assertRaisesRegex(MergeError, msg):
+            run(campaign(), other)
+        self.assertEqual(run(campaign(), other, force=True).report.mode, "two-way")
+
+
+class TestSurvivingMutants(unittest.TestCase):
+    """Rules the refuter could remove without a test failing."""
+
+    def test_two_way_keeps_attribute_missing_from_new(self) -> None:
+        camp = campaign()
+        f.one(camp, "battery").find("PowerContainer").set("MaxOutPut", "7")  # type: ignore[union-attr]
+        power = f.one(run(camp, f.sub(*f.design(0))).root, "battery").find("PowerContainer")
+        assert power is not None
+        self.assertEqual(power.get("MaxOutPut"), "7")
+
+    def test_two_way_keeps_child_missing_from_new(self) -> None:
+        camp = campaign()
+        ET.SubElement(f.one(camp, "battery"), "LightComponent", {"Range": "5"})
+        battery = f.one(run(camp, f.sub(*f.design(0))).root, "battery")
+        self.assertIsNotNone(battery.find("LightComponent"))
+
+    def test_upgrade_original_attribute_kept(self) -> None:
+        camp = campaign()
+        battery = f.one(camp, "battery")
+        battery.find("PowerContainer").set("Capacity", "150")  # type: ignore[union-attr]
+        battery.append(
+            ET.fromstring(
+                '<Upgrade identifier="increasecapacity" level="1">'
+                '<PowerContainer><Capacity value="100" /></PowerContainer></Upgrade>'
+            )
+        )
+        out = f.one(run(camp, f.sub(*f.design(0, capacity="120"))).root, "battery")
+        self.assertEqual(out.find("PowerContainer").get("Capacity"), "150")  # type: ignore[union-attr]
+
+    def test_crate_stack_cap(self) -> None:
+        tanks = list(range(300, 333))
+        camp = f.sub(
+            *f.design(100, cabinet_slots=[tanks], extra=[f.cargo(i, "oxygentank") for i in tanks])
+        )
+        result = run(camp, f.sub(*f.design(0, cabinet=None)), f.sub(*f.design(500)))
+        crate = f.one(result.root, "metalcrate").find("ItemContainer")
+        assert crate is not None
+        slots = subxml.parse_contained(crate.get("contained"))
+        self.assertEqual([len(s) for s in slots if s], [32, 1])
+
+    def test_root_name_and_supplies_kept(self) -> None:
+        camp = campaign()
+        camp.set("initialsuppliesspawned", "true")
+        new = f.sub(*f.design(0), name="Renamed", initialsuppliesspawned="false")
+        result = run(camp, new)
+        self.assertEqual(result.root.get("name"), "Test Sub")
+        self.assertEqual(result.root.get("initialsuppliesspawned"), "true")
+
+    def test_box_wire_change_replaces_box(self) -> None:
+        camp = campaign(extra=logic_box(100, value="1", timeframe="1"))
+        new = f.sub(*f.design(0, extra=logic_box(0, value="0", timeframe="1", wire_target="0")))
+        for base in (None, f.sub(*f.design(500, extra=logic_box(500, value="0", timeframe="1")))):
+            with self.subTest(three_way=base is not None):
+                self.assertEqual(len(run(camp, new, base).report.boxes_replaced), 1)
 
 
 if __name__ == "__main__":

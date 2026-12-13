@@ -3,8 +3,10 @@
 `snapshot` copies every installed Workshop and local-mod `.sub` into
 `<data dir>/SubUpdater/snapshots/<sha256>.sub` and records it in `index.json`,
 so a player keeps every version of a sub they ever had. Without `--base`, the
-updater scores each candidate by the share of the campaign's design keys it
-contains and uses the best one scoring at least BASE_THRESHOLD.
+updater scores each candidate against the campaign (see `score`) and uses the
+best one scoring at least BASE_THRESHOLD; on a tie the earlier candidate wins
+(the stored base first, then snapshots oldest first). A candidate identical to
+the new design is a valid base: the campaign is then already up to date.
 """
 
 from __future__ import annotations
@@ -141,20 +143,31 @@ def snapshot_candidates(data_dir: Path, sub_name: str) -> list[Path]:
 
 
 def _score_keys(model: m.SubModel) -> Counter[m.Key]:
-    return Counter(m.entity_key(model.by_id[i]) for i in model.ids_of(m.DESIGN, m.BOX))
+    keys: Counter[m.Key] = Counter()
+    for eid in model.ids_of(m.DESIGN, m.BOX):
+        el = model.by_id[eid]
+        if el.tag != "Item" or not m.is_attachable(el):
+            keys[m.entity_key(el)] += 1
+    return keys
 
 
 def score(campaign: m.SubModel, candidate: m.SubModel) -> float:
-    """Return the share of the campaign's design keys found in a candidate.
+    """Return how well a candidate base fits the campaign, from 0 to 1.
 
-    Keys cover Structures, Hulls, Gaps, WayPoints and non-wire design Items.
+    The lower of the share of the campaign's design keys found in the candidate
+    and the share of the candidate's found in the campaign, so a candidate newer
+    than the campaign (holding the designer's later additions) scores below 1.
+    Keys cover Structures, Hulls, Gaps, WayPoints and non-wire design Items,
+    leaving out attachable Items (players add and remove those) on both sides.
     """
     camp = _score_keys(campaign)
-    total = sum(camp.values())
-    if total == 0:
-        return 0.0
     cand = _score_keys(candidate)
-    return sum(min(n, cand[k]) for k, n in camp.items()) / total
+    camp_total = sum(camp.values())
+    cand_total = sum(cand.values())
+    if camp_total == 0 or cand_total == 0:
+        return 0.0
+    common = sum((camp & cand).values())
+    return min(common / camp_total, common / cand_total)
 
 
 def design_fingerprint(model: m.SubModel) -> Counter[object]:
@@ -176,21 +189,17 @@ class BaseChoice:
     note: str
 
 
-def choose_base(
-    campaign: ET.Element, new: ET.Element, candidates: Sequence[Path]
-) -> BaseChoice:
+def choose_base(campaign: ET.Element, candidates: Sequence[Path]) -> BaseChoice:
     """Pick the best base among candidate files.
 
     Args:
         campaign: The campaign sub root.
-        new: The new design root.
         candidates: Candidate base files, in priority order.
 
     Returns:
         The chosen base and a note for the report.
     """
     camp_model = m.SubModel.build(campaign)
-    new_print = design_fingerprint(m.SubModel.build(new))
     best: tuple[float, Path, ET.Element] | None = None
     seen: set[str] = set()
     for path in candidates:
@@ -206,10 +215,7 @@ def choose_base(
             root = subxml.parse_sub(data)
         except UsageError:
             continue
-        cand = m.SubModel.build(root)
-        if design_fingerprint(cand) == new_print:
-            continue
-        value = score(camp_model, cand)
+        value = score(camp_model, m.SubModel.build(root))
         if value >= BASE_THRESHOLD and (best is None or value > best[0]):
             best = (value, path, root)
     if best is None:

@@ -70,7 +70,8 @@ def _match_keyed(a: m.SubModel, b: m.SubModel, result: Matching) -> None:
         b_groups[m.entity_key(b.by_id[eid])].append(eid)
     for key, a_ids in a_groups.items():
         b_ids = b_groups.get(key, [])
-        for a_id, b_id in zip(a_ids, b_ids):
+        # Duplicates pair in document order; a surplus on either side stays unpaired.
+        for a_id, b_id in zip(a_ids, b_ids, strict=False):
             result.pair(a_id, b_id)
         if len(a_ids) != len(b_ids) and (len(a_ids) > 1 or len(b_ids) > 1):
             result.count_diffs.append((" ".join(key), len(a_ids), len(b_ids)))
@@ -107,9 +108,7 @@ def _match_swaps(
                     break
 
 
-def wire_key(
-    model: m.SubModel, wire_id: int, item_map: dict[int, int] | None
-) -> WireKey | None:
+def wire_key(model: m.SubModel, wire_id: int, item_map: dict[int, int] | None) -> WireKey | None:
     """Return a wire's key, or None when an end item is unmatched.
 
     Args:
@@ -162,6 +161,6 @@ def match_internals(a: m.SubModel, b: m.SubModel, result: Matching) -> None:
         a_idents = [a.by_id[i].get("identifier") if i in a.by_id else None for i in a_ids]
         b_idents = [b.by_id[i].get("identifier") if i in b.by_id else None for i in b_ids]
         if a_idents == b_idents:
-            for a_id, b_id in zip(a_ids, b_ids):
+            for a_id, b_id in zip(a_ids, b_ids, strict=True):
                 if a_id in a.by_id and b_id in b.by_id:
                     result.pair(a_id, b_id)

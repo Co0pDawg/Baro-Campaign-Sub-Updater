@@ -17,6 +17,19 @@ from subupdater.errors import MergeError, UsageError
 
 _MAX_NAME_CHARS = 255
 _INT32 = struct.Struct("<i")
+# Banning these also rules out absolute paths ("/x", "\\x", "C:x").
+_UNSAFE_NAME_PARTS = ("..", "/", "\\", ":", "\0")
+
+
+def check_entry_name(name: str) -> str:
+    """Return a save entry name, or refuse one that could escape a folder when joined to it.
+
+    Raises:
+        UsageError: The name is empty or holds `..`, `/`, a backslash, `:` or NUL.
+    """
+    if not name or any(part in name for part in _UNSAFE_NAME_PARTS):
+        raise UsageError(f"unsafe entry name in save: {name!r}")
+    return name
 
 
 @dataclass(frozen=True)
@@ -43,7 +56,7 @@ def read_save(raw: bytes) -> list[SaveEntry]:
         The entries in file order, each with its header kept verbatim.
 
     Raises:
-        UsageError: The bytes are not a save container.
+        UsageError: The bytes are not a save container, or an entry name is unsafe.
     """
     try:
         stream = gzip.decompress(raw)
@@ -59,7 +72,7 @@ def read_save(raw: bytes) -> list[SaveEntry]:
         pos += 4
         if chars <= 0 or chars > _MAX_NAME_CHARS or pos + 2 * chars + 4 > len(stream):
             raise UsageError("not a Barotrauma save: bad entry name length")
-        name = stream[pos : pos + 2 * chars].decode("utf-16-le")
+        name = check_entry_name(stream[pos : pos + 2 * chars].decode("utf-16-le"))
         pos += 2 * chars
         header = stream[start:pos]
         (length,) = _INT32.unpack_from(stream, pos)
@@ -121,9 +134,7 @@ def replace_entry(entries: Sequence[SaveEntry], name: str, data: bytes) -> list[
     return [SaveEntry(e.name, e.header, data) if e.name == name else e for e in entries]
 
 
-def assert_others_identical(
-    before: Sequence[SaveEntry], after_raw: bytes, changed: str
-) -> None:
+def assert_others_identical(before: Sequence[SaveEntry], after_raw: bytes, changed: str) -> None:
     """Check that a rewritten save differs from the original only in one entry.
 
     Args:
@@ -138,7 +149,7 @@ def assert_others_identical(
     after = read_save(after_raw)
     if [e.name for e in before] != [e.name for e in after]:
         raise MergeError("rewritten save has a different entry list")
-    for old, new in zip(before, after):
+    for old, new in zip(before, after, strict=True):
         if old.name == changed:
             continue
         if old.header != new.header or old.data != new.data:

@@ -78,7 +78,8 @@ def item(
 
 def fixed(i: int, ident: str, rect: str, inner: str = "", **attrs: str) -> str:
     """Return a non-attachable design Item (no pickable component)."""
-    return item(i, ident, rect, inner, holdable=False, **attrs)
+    condition = attrs.pop("condition", "100")
+    return item(i, ident, rect, inner, True, False, condition, **attrs)
 
 
 def cargo(i: int, ident: str, rect: str = "300,90,10,10", inner: str = "") -> str:

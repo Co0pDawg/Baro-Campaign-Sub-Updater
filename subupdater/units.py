@@ -97,7 +97,8 @@ def layout_signature(model: m.SubModel, box_id: int) -> Canon:
     wires: list[Canon] = []
     labels: list[Canon] = []
     if box is not None:
-        for comp, item_id in zip(box.findall("Component"), component_items(model, box_id)):
+        comps = box.findall("Component")
+        for comp, item_id in zip(comps, component_items(model, box_id), strict=True):
             item = model.by_id.get(item_id) if item_id is not None else None
             components.append(
                 (

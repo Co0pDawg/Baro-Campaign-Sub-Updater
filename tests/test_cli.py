@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import gzip
 import io
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from subupdater import cli, container, savefile, subxml
-from subupdater.errors import MergeError
+from subupdater import bases, cli, container, savefile, subxml
+from subupdater import model as m
+from subupdater.errors import MergeError, UsageError
 from tests import fixtures as f
 from tests.test_merge import campaign
 
@@ -56,15 +58,23 @@ class TestContainer(_TempDirTest):
         save = self.write_save()
         new = self.write_sub("new.sub", f.sub(*f.design(0, capacity="200")))
         code, out, err = run_cli(
-            "update", str(save), "--new", str(new), "--sub", "Test Sub.sub",
-            "--base", "none", "--data-dir", str(self.data_dir),
+            "update",
+            str(save),
+            "--new",
+            str(new),
+            "--sub",
+            "Test Sub.sub",
+            "--base",
+            "none",
+            "--data-dir",
+            str(self.data_dir),
         )
         self.assertEqual(code, 0, err)
         written = self.dir / "Run.updated.save"
         before = container.read_save(save.read_bytes())
         after = container.read_save(written.read_bytes())
         self.assertEqual([e.name for e in before], [e.name for e in after])
-        for old, new_entry in zip(before, after):
+        for old, new_entry in zip(before, after, strict=True):
             if old.name == "Test Sub.sub":
                 self.assertNotEqual(old.data, new_entry.data)
                 root = subxml.parse_sub(new_entry.data)
@@ -114,6 +124,27 @@ class TestContainer(_TempDirTest):
         code, _, _ = run_cli("update")
         self.assertEqual(code, 2)
 
+    def test_unsafe_entry_names_rejected(self) -> None:
+        for name in (
+            "..\\..\\pwned.sub",
+            "../pwned.sub",
+            "Sub/x.sub",
+            "C:pwned.sub",
+            "a\0.sub",
+            "/abs.sub",
+        ):
+            with self.subTest(name=name):
+                raw = f.make_save([("gamesession.xml", GAMESESSION), (name, f.gz_sub(campaign()))])
+                with self.assertRaisesRegex(UsageError, "unsafe entry name"):
+                    container.read_save(raw)
+                save = self.dir / "Evil.save"
+                save.write_bytes(raw)
+                code, _, err = run_cli("list", str(save))
+                self.assertEqual(code, 2)
+                self.assertIn("unsafe entry name", err)
+        with self.assertRaisesRegex(UsageError, "unsafe entry name"):
+            savefile.stored_base_path(self.dir / "Run.save", "..\\pwned.sub")
+
 
 class TestApply(_TempDirTest):
     """`update --apply`."""
@@ -123,8 +154,15 @@ class TestApply(_TempDirTest):
         original = save.read_bytes()
         new = self.write_sub("new.sub", f.sub(*f.design(0, capacity="200")))
         code, _, err = run_cli(
-            "update", str(save), "--new", str(new), "--sub", "Test Sub.sub", "--base",
-            str(self.write_sub("base.sub", f.sub(*f.design(500)))), "--apply",
+            "update",
+            str(save),
+            "--new",
+            str(new),
+            "--sub",
+            "Test Sub.sub",
+            "--base",
+            str(self.write_sub("base.sub", f.sub(*f.design(500)))),
+            "--apply",
         )
         return code, err, save, original
 
@@ -148,8 +186,9 @@ class TestApply(_TempDirTest):
             save.write_bytes(save.read_bytes() + b"changed")
             return target
 
-        with mock.patch.object(savefile, "game_running", return_value=False), mock.patch.object(
-            savefile, "backup", side_effect=backup_then_touch
+        with (
+            mock.patch.object(savefile, "game_running", return_value=False),
+            mock.patch.object(savefile, "backup", side_effect=backup_then_touch),
         ):
             code, err, save, original = self._apply()
         self.assertEqual(code, 1)
@@ -164,17 +203,91 @@ class TestApply(_TempDirTest):
         self.assertIn("running", err)
         self.assertEqual(save.read_bytes(), original)
 
+    def test_rerun_after_apply_is_up_to_date(self) -> None:
+        with mock.patch.object(savefile, "game_running", return_value=False):
+            code, err, save, _ = self._apply()
+        self.assertEqual(code, 0, err)
+        report = self.dir / "again.txt"
+        code, out, err = run_cli(
+            "update",
+            str(save),
+            "--new",
+            str(self.dir / "new.sub"),
+            "--sub",
+            "Test Sub.sub",
+            "--data-dir",
+            str(self.data_dir),
+            "--report",
+            str(report),
+        )
+        self.assertEqual(code, 0, err)
+        text = report.read_text(encoding="utf-8")
+        self.assertIn("three-way merge", text)
+        self.assertIn("already up to date with this design", text)
+        for section in ("added", "removed", "moved", "attribute changes", "circuit boxes replaced"):
+            self.assertIn(f"Design changes applied: {section}: 0", text)
+
+    def test_unknown_game_state_refuses_apply_unless_assumed_closed(self) -> None:
+        with mock.patch.object(savefile, "game_running", return_value=None):
+            code, err, save, original = self._apply()
+        self.assertEqual(code, 1)
+        self.assertIn("--assume-closed", err)
+        self.assertEqual(save.read_bytes(), original)
+        with mock.patch.object(savefile, "game_running", return_value=None):
+            code, _, err = run_cli(
+                "update",
+                str(save),
+                "--new",
+                str(self.dir / "new.sub"),
+                "--sub",
+                "Test Sub.sub",
+                "--base",
+                "none",
+                "--apply",
+                "--assume-closed",
+            )
+        self.assertEqual(code, 0, err)
+        self.assertNotEqual(save.read_bytes(), original)
+
     def test_stored_base_used_next_time(self) -> None:
         with mock.patch.object(savefile, "game_running", return_value=False):
             self._apply()
         newer = self.write_sub("newer.sub", f.sub(*f.design(0, capacity="300")))
         code, out, err = run_cli(
-            "update", str(self.dir / "Run.save"), "--new", str(newer), "--sub", "Test Sub.sub",
-            "--data-dir", str(self.data_dir),
+            "update",
+            str(self.dir / "Run.save"),
+            "--new",
+            str(newer),
+            "--sub",
+            "Test Sub.sub",
+            "--data-dir",
+            str(self.data_dir),
         )
         self.assertEqual(code, 0, err)
         self.assertIn("stored base found", out)
         self.assertIn("three-way merge", out)
+
+
+class TestGameRunning(unittest.TestCase):
+    """The game-running check says "unknown" when it cannot tell."""
+
+    def test_unknown_when_the_check_fails(self) -> None:
+        failures = (
+            subprocess.TimeoutExpired(["tasklist"], 15),
+            FileNotFoundError("tasklist"),
+            PermissionError("denied"),
+        )
+        for failure in failures:
+            with (
+                self.subTest(failure=type(failure).__name__),
+                mock.patch.object(subprocess, "run", side_effect=failure),
+            ):
+                self.assertIsNone(savefile.game_running())
+
+    def test_nonzero_exit_is_unknown(self) -> None:
+        done = subprocess.CompletedProcess(["x"], 2, stdout="", stderr="error")
+        with mock.patch.object(subprocess, "run", return_value=done):
+            self.assertIsNone(savefile.game_running())
 
 
 class TestMergeCommand(_TempDirTest):
@@ -186,8 +299,17 @@ class TestMergeCommand(_TempDirTest):
         for name, gz in (("out.sub", True), ("out.xml", False)):
             out = self.dir / name
             code, _, err = run_cli(
-                "merge", "--campaign", str(camp), "--new", str(new), "--out", str(out),
-                "--report", str(self.dir / "r.txt"), "--data-dir", str(self.data_dir),
+                "merge",
+                "--campaign",
+                str(camp),
+                "--new",
+                str(new),
+                "--out",
+                str(out),
+                "--report",
+                str(self.dir / "r.txt"),
+                "--data-dir",
+                str(self.data_dir),
             )
             self.assertEqual(code, 0, err)
             self.assertEqual(out.read_bytes().startswith(b"\x1f\x8b"), gz)
@@ -246,8 +368,15 @@ class TestSnapshotAndAutoBase(_TempDirTest):
         new = self.write_sub("new.sub", f.sub(*f.design(0, capacity="200")))
         out = self.dir / "out.xml"
         code, text, err = run_cli(
-            "merge", "--campaign", str(camp), "--new", str(new), "--out", str(out),
-            "--data-dir", str(self.data_dir),
+            "merge",
+            "--campaign",
+            str(camp),
+            "--new",
+            str(new),
+            "--out",
+            str(out),
+            "--data-dir",
+            str(self.data_dir),
         )
         self.assertEqual(code, 0, err)
         self.assertIn("three-way merge", text)
@@ -256,17 +385,36 @@ class TestSnapshotAndAutoBase(_TempDirTest):
         assert battery is not None
         self.assertEqual(battery.get("Capacity"), "200")
 
-    def test_new_itself_is_not_a_base(self) -> None:
+    def test_design_identical_snapshot_is_used(self) -> None:
         self._install("111", f.sub(*f.design(500, capacity="200")), "2.0")
         run_cli("snapshot", "--data-dir", str(self.data_dir))
         camp = self.write_sub("camp.sub", campaign())
         new = self.write_sub("new.sub", f.sub(*f.design(0, capacity="200")))
         code, text, _ = run_cli(
-            "merge", "--campaign", str(camp), "--new", str(new), "--out", str(self.dir / "o.xml"),
-            "--data-dir", str(self.data_dir),
+            "merge",
+            "--campaign",
+            str(camp),
+            "--new",
+            str(new),
+            "--out",
+            str(self.dir / "o.xml"),
+            "--data-dir",
+            str(self.data_dir),
         )
         self.assertEqual(code, 0)
-        self.assertIn("no base found: two-way merge", text)
+        self.assertIn("three-way merge", text)
+        self.assertIn("already up to date with this design", text)
+
+    def test_score_is_symmetric(self) -> None:
+        camp = m.SubModel.build(f.sub(*f.design(100)))
+        newer = f.sub(*f.design(500, extra=[f.fixed(600, "pump", "300,90,20,20")]))
+        # Attachable items are left out on both sides: 4 map keys vs 4 map keys + the pump.
+        self.assertAlmostEqual(bases.score(camp, m.SubModel.build(newer)), 0.8)
+        self.assertAlmostEqual(bases.score(m.SubModel.build(newer), camp), 0.8)
+        cand = self.dir / "newer.sub"
+        cand.write_bytes(f.gz_sub(newer))
+        choice = bases.choose_base(camp.root, [cand])
+        self.assertIsNone(choice.root)
 
     def test_below_threshold_falls_back_to_two_way(self) -> None:
         other = f.design(500)
@@ -276,8 +424,15 @@ class TestSnapshotAndAutoBase(_TempDirTest):
         camp = self.write_sub("camp.sub", campaign())
         new = self.write_sub("new.sub", f.sub(*f.design(0, capacity="200")))
         code, text, _ = run_cli(
-            "merge", "--campaign", str(camp), "--new", str(new), "--out", str(self.dir / "o.xml"),
-            "--data-dir", str(self.data_dir),
+            "merge",
+            "--campaign",
+            str(camp),
+            "--new",
+            str(new),
+            "--out",
+            str(self.dir / "o.xml"),
+            "--data-dir",
+            str(self.data_dir),
         )
         self.assertEqual(code, 0)
         self.assertIn("no base found: two-way merge", text)
@@ -288,8 +443,17 @@ class TestSnapshotAndAutoBase(_TempDirTest):
         camp = self.write_sub("camp.sub", campaign())
         new = self.write_sub("new.sub", f.sub(*f.design(0, capacity="200")))
         code, text, _ = run_cli(
-            "merge", "--campaign", str(camp), "--new", str(new), "--out", str(self.dir / "o.xml"),
-            "--data-dir", str(self.data_dir), "--base", "none",
+            "merge",
+            "--campaign",
+            str(camp),
+            "--new",
+            str(new),
+            "--out",
+            str(self.dir / "o.xml"),
+            "--data-dir",
+            str(self.data_dir),
+            "--base",
+            "none",
         )
         self.assertEqual(code, 0)
         self.assertIn("two-way merge", text)

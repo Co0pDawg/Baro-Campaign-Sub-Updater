@@ -102,8 +102,13 @@ def _orphans(out: ET.Element, by_id: dict[int, ET.Element], campaign: m.SubModel
                 listed.update(slot)
     out_hulls = [r for r in (subxml.rect_of(h) for h in out if h.tag == "Hull") if r]
     camp_hulls = [
-        r for r in (subxml.rect_of(campaign.by_id[i]) for i in campaign.order
-                    if campaign.by_id[i].tag == "Hull") if r
+        r
+        for r in (
+            subxml.rect_of(campaign.by_id[i])
+            for i in campaign.order
+            if campaign.by_id[i].tag == "Hull"
+        )
+        if r
     ]
     orphans: list[int] = []
     for cid in campaign.order:

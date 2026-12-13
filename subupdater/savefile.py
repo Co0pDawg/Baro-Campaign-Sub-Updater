@@ -11,6 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from subupdater.container import check_entry_name
 from subupdater.errors import MergeError
 
 _TIMEOUT_SECONDS = 15
@@ -21,28 +22,31 @@ def sha256_of(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def game_running() -> bool:
-    """Return True when Barotrauma is running on this machine."""
-    if sys.platform == "win32":
-        result = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq Barotrauma.exe", "/NH"],
-            capture_output=True,
-            text=True,
-            timeout=_TIMEOUT_SECONDS,
-            check=False,
-        )
-        return "barotrauma.exe" in result.stdout.lower()
+def game_running() -> bool | None:
+    """Return whether Barotrauma is running here: True, False, or None when unknown.
+
+    Unknown when the process list cannot be read: `tasklist` / `pgrep` missing,
+    timing out, refused, or exiting with an error.
+    """
+    windows = sys.platform == "win32"
+    command = (
+        ["tasklist", "/FI", "IMAGENAME eq Barotrauma.exe", "/NH"]
+        if windows
+        else ["pgrep", "-x", "Barotrauma"]
+    )
     try:
         result = subprocess.run(
-            ["pgrep", "-x", "Barotrauma"],
-            capture_output=True,
-            text=True,
-            timeout=_TIMEOUT_SECONDS,
-            check=False,
+            command, capture_output=True, text=True, timeout=_TIMEOUT_SECONDS, check=False
         )
-    except FileNotFoundError:
-        return False
-    return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if windows:
+        if result.returncode != 0:
+            return None
+        return "barotrauma.exe" in result.stdout.lower()
+    if result.returncode in (0, 1):  # pgrep: 0 found, 1 none found
+        return result.returncode == 0
+    return None
 
 
 def backup_path(save: Path, now: datetime.datetime | None = None) -> Path:
@@ -52,8 +56,12 @@ def backup_path(save: Path, now: datetime.datetime | None = None) -> Path:
 
 
 def stored_base_path(save: Path, entry_name: str) -> Path:
-    """Return where the next base for a save entry is stored."""
-    return save.parent / f"{save.stem}.subupdater" / entry_name
+    """Return where the next base for a save entry is stored.
+
+    Raises:
+        UsageError: The entry name could escape the folder.
+    """
+    return save.parent / f"{save.stem}.subupdater" / check_entry_name(entry_name)
 
 
 def backup(save: Path) -> Path:
@@ -63,7 +71,7 @@ def backup(save: Path) -> Path:
     return target
 
 
-def apply(save: Path, original_hash: str, new_bytes: bytes) -> Path:
+def apply(save: Path, original_hash: str, new_bytes: bytes, assume_closed: bool = False) -> Path:
     """Replace a save with new bytes, safely.
 
     Refuses while the game runs, backs the save up, re-checks that the save is
@@ -74,16 +82,23 @@ def apply(save: Path, original_hash: str, new_bytes: bytes) -> Path:
         save: The save file.
         original_hash: The sha256 of the save when it was read.
         new_bytes: The new save bytes.
+        assume_closed: Go ahead when it cannot be told whether the game runs.
 
     Returns:
         The backup's path.
 
     Raises:
-        MergeError: The game is running, the save changed, or the write could
-            not be confirmed.
+        MergeError: The game is running (or may be), the save changed, or the
+            write could not be confirmed.
     """
-    if game_running():
+    running = game_running()
+    if running:
         raise MergeError("Barotrauma is running; close the game before --apply")
+    if running is None and not assume_closed:
+        raise MergeError(
+            "could not tell whether Barotrauma is running; close the game and pass "
+            "--assume-closed to apply"
+        )
     saved = backup(save)
     if sha256_of(save.read_bytes()) != original_hash:
         raise MergeError("the save changed since it was read; nothing written")

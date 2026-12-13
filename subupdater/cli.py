@@ -41,8 +41,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_update.add_argument("--apply", action="store_true", help="replace the original save")
     p_update.add_argument("--out", type=Path, help="where to write the merged save")
     p_update.add_argument("--report", type=Path, help="also write the report here")
-    p_update.add_argument("--drop-unmatched", action="store_true")
-    p_update.add_argument("--data-dir", type=Path, help="game data folder (snapshot cache)")
+    _add_merge_switches(p_update)
+    p_update.add_argument(
+        "--assume-closed",
+        action="store_true",
+        help="apply even when it cannot be told whether the game is running",
+    )
 
     p_merge = sub.add_parser("merge", help="merge bare sub files")
     p_merge.add_argument("--campaign", type=Path, required=True)
@@ -50,13 +54,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_merge.add_argument("--base", help="old design .sub/.xml, or 'none' for a two-way merge")
     p_merge.add_argument("--out", type=Path, required=True)
     p_merge.add_argument("--report", type=Path, help="also write the report here")
-    p_merge.add_argument("--drop-unmatched", action="store_true")
-    p_merge.add_argument("--data-dir", type=Path, help="game data folder (snapshot cache)")
+    _add_merge_switches(p_merge)
 
     p_snap = sub.add_parser("snapshot", help="cache every installed mod sub as a future base")
     p_snap.add_argument("--game-dir", type=Path, help="game install folder (for LocalMods)")
     p_snap.add_argument("--data-dir", type=Path, help="game data folder")
     return parser
+
+
+def _add_merge_switches(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--drop-unmatched", action="store_true")
+    parser.add_argument(
+        "--keep-player-wires",
+        action="store_true",
+        help="two-way: keep campaign wires missing from the new design whose ends survive",
+    )
+    parser.add_argument(
+        "--force", action="store_true", help="merge even when the new sub looks like another sub"
+    )
+    parser.add_argument("--data-dir", type=Path, help="game data folder (snapshot cache)")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -122,7 +138,6 @@ def _pick_entry(entries: Sequence[container.SaveEntry], wanted: str | None) -> c
 def _resolve_base(
     arg: str | None,
     campaign: ET.Element,
-    new: ET.Element,
     stored: Path | None,
     data_dir: Path | None,
 ) -> bases.BaseChoice:
@@ -137,13 +152,18 @@ def _resolve_base(
         print(f"stored base found: {stored}")
     name = campaign.get("name", "")
     candidates += bases.snapshot_candidates(data_dir or bases.default_data_dir(), name)
-    return bases.choose_base(campaign, new, candidates)
+    return bases.choose_base(campaign, candidates)
 
 
 def _run_merge(
-    campaign: ET.Element, new: ET.Element, choice: bases.BaseChoice, drop: bool
+    campaign: ET.Element, new: ET.Element, choice: bases.BaseChoice, args: argparse.Namespace
 ) -> MergeResult:
-    options = MergeOptions(drop_unmatched=drop, base_note=choice.note)
+    options = MergeOptions(
+        drop_unmatched=args.drop_unmatched,
+        base_note=choice.note,
+        keep_player_wires=args.keep_player_wires,
+        force=args.force,
+    )
     return merge(campaign, new, choice.root, options)
 
 
@@ -165,14 +185,14 @@ def _cmd_update(args: argparse.Namespace) -> int:
     new_bytes = _read(args.new)
     new = subxml.parse_sub(new_bytes)
     stored = savefile.stored_base_path(save, entry.name)
-    choice = _resolve_base(args.base, campaign, new, stored, args.data_dir)
-    result = _run_merge(campaign, new, choice, args.drop_unmatched)
+    choice = _resolve_base(args.base, campaign, stored, args.data_dir)
+    result = _run_merge(campaign, new, choice, args)
     sub_data = gzip.compress(subxml.serialize_sub(result.root), mtime=0)
     new_raw = container.write_save(container.replace_entry(entries, entry.name, sub_data))
     container.assert_others_identical(entries, new_raw, entry.name)
     _emit_report(result, args.report)
     if args.apply:
-        backup = savefile.apply(save, original_hash, new_raw)
+        backup = savefile.apply(save, original_hash, new_raw, args.assume_closed)
         base_file = savefile.store_base(save, entry.name, new_bytes)
         print(f"updated {save} (backup: {backup}); stored the new design as base: {base_file}")
     if not args.apply or args.out is not None:
@@ -188,8 +208,8 @@ def _cmd_update(args: argparse.Namespace) -> int:
 def _cmd_merge(args: argparse.Namespace) -> int:
     campaign = subxml.load_sub_file(args.campaign)
     new = subxml.load_sub_file(args.new)
-    choice = _resolve_base(args.base, campaign, new, None, args.data_dir)
-    result = _run_merge(campaign, new, choice, args.drop_unmatched)
+    choice = _resolve_base(args.base, campaign, None, args.data_dir)
+    result = _run_merge(campaign, new, choice, args)
     data = subxml.serialize_sub(result.root)
     out: Path = args.out
     if out.suffix.lower() == ".sub":
@@ -204,9 +224,10 @@ def _cmd_merge(args: argparse.Namespace) -> int:
 def _cmd_snapshot(args: argparse.Namespace) -> int:
     data_dir = args.data_dir or bases.default_data_dir()
     result = bases.take_snapshot(data_dir, args.game_dir)
-    print(f"found {result.found} sub file(s); {result.added} new snapshot(s) in "
-          f"{bases.snapshot_dir(data_dir)}")
+    print(
+        f"found {result.found} sub file(s); {result.added} new snapshot(s) in "
+        f"{bases.snapshot_dir(data_dir)}"
+    )
     for line in result.skipped:
         print(f"skipped {line}")
     return 0
-
