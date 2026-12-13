@@ -1,0 +1,367 @@
+"""Merge rules on small synthetic subs."""
+
+from __future__ import annotations
+
+import unittest
+import xml.etree.ElementTree as ET
+
+from subupdater import subxml, validate
+from subupdater.errors import MergeError
+from subupdater.merge import MergeOptions, MergeResult, merge
+from subupdater.model import SubModel
+from tests import fixtures as f
+
+UPGRADE = '<Upgrade identifier="increasewallhealth" level="2" />'
+
+
+def campaign(**kw: object) -> ET.Element:
+    """Return the campaign copy: IDs +100, damage, charge, an upgrade and 2 tanks in the cabinet."""
+    extra = [f.cargo(200, "oxygentank"), f.cargo(201, "oxygentank")]
+    extra += list(kw.pop("extra", []))  # type: ignore[call-overload]
+    return f.sub(
+        *f.design(
+            100,
+            cabinet_slots=[[200, 201]],
+            charge="40",
+            condition="55",
+            wall_inner=UPGRADE,
+            extra=extra,
+            **kw,  # type: ignore[arg-type]
+        )
+    )
+
+
+def canon(el: ET.Element) -> str:
+    """Return an element's XML with whitespace-only text removed."""
+    copy = ET.fromstring(ET.tostring(el))
+    for node in copy.iter():
+        if node.text is not None and not node.text.strip():
+            node.text = None
+        node.tail = None
+    return ET.tostring(copy, encoding="unicode")
+
+
+def run(
+    camp: ET.Element,
+    new: ET.Element,
+    base: ET.Element | None = None,
+    drop: bool = False,
+) -> MergeResult:
+    """Merge and return the result."""
+    return merge(camp, new, base, MergeOptions(drop_unmatched=drop))
+
+
+def link_ws(item: ET.Element, pin: str) -> list[int]:
+    """Return the wire IDs linked on an item's pin."""
+    for p in subxml.pins(item):
+        if p.get("name") == pin:
+            return [int(link.get("w", "0")) for link in p.findall("link")]
+    raise AssertionError(f"no pin {pin}")
+
+
+class TestUnchanged(unittest.TestCase):
+    """An unchanged design leaves the campaign's design as it was."""
+
+    def test_unchanged_design_equals_campaign(self) -> None:
+        camp = campaign()
+        result = run(camp, f.sub(*f.design(0)), f.sub(*f.design(500)))
+        out = {subxml.entity_id(el): canon(el) for el in result.root}
+        for el in camp:
+            self.assertEqual(canon(el), out[subxml.entity_id(el)])
+        self.assertEqual(len(out), len(camp))
+        self.assertFalse(result.report.added or result.report.removed)
+
+
+class TestThreeWay(unittest.TestCase):
+    """Three-way merges with a base."""
+
+    def test_attribute_change_keeps_condition_and_charge(self) -> None:
+        result = run(campaign(), f.sub(*f.design(0, capacity="200")), f.sub(*f.design(500)))
+        battery = f.one(result.root, "battery")
+        self.assertEqual(battery.get("ID"), "106")
+        self.assertEqual(battery.get("conditionpercentage"), "55")
+        power = battery.find("PowerContainer")
+        assert power is not None
+        self.assertEqual(power.get("Capacity"), "200")
+        self.assertEqual(power.get("Charge"), "40")
+        wall = next(el for el in result.root if el.tag == "Structure")
+        self.assertIsNotNone(wall.find("Upgrade"))
+        self.assertTrue(any("Capacity" in c for c in result.report.attribute_changes))
+
+    def test_added_item_gets_fresh_id_and_translated_link(self) -> None:
+        lamp = f.item(9, "lamp", "150,90,10,10", linked="5")
+        result = run(campaign(), f.sub(*f.design(0, extra=[lamp])), f.sub(*f.design(500)))
+        out_lamp = f.one(result.root, "lamp")
+        self.assertEqual(out_lamp.get("ID"), "202")  # campaign max ID 201 + 1
+        self.assertEqual(out_lamp.get("linked"), "105")  # the campaign junction box
+
+    def test_designer_removed_container_cargo_goes_to_crate(self) -> None:
+        result = run(campaign(), f.sub(*f.design(0, cabinet=None)), f.sub(*f.design(500)))
+        self.assertEqual(f.by_ident(result.root, "cabinet"), [])
+        crate = f.one(result.root, "metalcrate")
+        self.assertEqual(result.crate_ids, frozenset({subxml.entity_id(crate)}))
+        container = crate.find("ItemContainer")
+        assert container is not None
+        slots = subxml.parse_contained(container.get("contained"))
+        self.assertEqual(len(slots), 20)
+        self.assertEqual(slots[0], [200, 201])
+        self.assertEqual(subxml.centre_of(crate), (50.0, 50.0))  # the Cargo waypoint
+        for tank in f.by_ident(result.root, "oxygentank"):
+            self.assertEqual(subxml.centre_of(tank), (50.0, 50.0))
+        self.assertEqual(result.report.leftovers["oxygentank"], 2)
+        self.assertEqual(validate.check_conservation(result.root, SubModel.build(campaign()),
+                                                     result.crate_ids), [])
+
+    def test_player_added_kept_and_player_removed_stays_removed(self) -> None:
+        player_lamp = f.item(300, "walllamp", "20,90,10,10")
+        camp = campaign(extra=[player_lamp])
+        designer_lamp_new = f.item(9, "searchlight", "250,90,10,10")
+        designer_lamp_base = f.item(509, "searchlight", "250,90,10,10")
+        result = run(
+            camp,
+            f.sub(*f.design(0, extra=[designer_lamp_new])),
+            f.sub(*f.design(500, extra=[designer_lamp_base])),
+        )
+        self.assertEqual(f.one(result.root, "walllamp").get("ID"), "300")
+        self.assertEqual(f.by_ident(result.root, "searchlight"), [])
+        self.assertEqual(len(result.report.player_removed), 1)
+        self.assertEqual(len(result.report.player_kept), 1)
+
+    def test_added_wire_links_both_panels(self) -> None:
+        def with_wire(o: int) -> list[str]:
+            ents = f.design(o)
+            ents[4] = f.item(
+                o + 5,
+                "junctionbox",
+                "100,90,20,20",
+                f.panel([("input", "power_in", [(o + 8, 0)]), ("output", "power_out", [(o + 9, 0)])]),
+            )
+            ents[5] = f.item(
+                o + 6,
+                "battery",
+                "200,90,20,20",
+                '<PowerContainer Capacity="100" Charge="0" />'
+                + f.panel([("input", "power_in", [(o + 9, 1)]), ("output", "power_out", [(o + 8, 1)])]),
+            )
+            return [*ents, f.wire(o + 9, "redwire")]
+
+        result = run(campaign(), f.sub(*with_wire(0)), f.sub(*f.design(500)))
+        red = f.one(result.root, "redwire")
+        red_id = subxml.entity_id(red)
+        self.assertGreater(red_id, 201)
+        self.assertEqual(link_ws(f.one(result.root, "junctionbox"), "power_out"), [red_id])
+        self.assertEqual(link_ws(f.one(result.root, "battery"), "power_in"), [red_id])
+        self.assertEqual(link_ws(f.one(result.root, "junctionbox"), "power_in"), [108])
+
+    def test_designer_removed_wire_is_unlinked(self) -> None:
+        new = f.design(0, wire_identifier="bluewire")
+        new = [e for e in new if 'identifier="bluewire"' not in e]
+        new[4] = f.item(5, "junctionbox", "100,90,20,20",
+                        f.panel([("input", "power_in", []), ("output", "power_out", [])]))
+        new[5] = f.item(6, "battery", "200,90,20,20", '<PowerContainer Capacity="100" />'
+                        + f.panel([("input", "power_in", []), ("output", "power_out", [])]))
+        result = run(campaign(), f.sub(*new), f.sub(*f.design(500)))
+        self.assertEqual(f.by_ident(result.root, "bluewire"), [])
+        self.assertEqual(link_ws(f.one(result.root, "junctionbox"), "power_in"), [])
+
+    def test_designer_stock_is_not_imported(self) -> None:
+        new = f.sub(
+            *f.design(0, cabinet_slots=[[20]], extra=[f.cargo(20, "smg"), f.cargo(21, "crowbar", "150,90,10,10")])
+        )
+        result = run(campaign(), new, f.sub(*f.design(500)))
+        self.assertEqual(f.by_ident(result.root, "smg"), [])
+        self.assertEqual(f.by_ident(result.root, "crowbar"), [])
+        self.assertEqual(result.report.stock_skipped, {"smg": 1, "crowbar": 1})
+        cabinet = f.one(result.root, "cabinet").find("ItemContainer")
+        assert cabinet is not None
+        self.assertEqual(subxml.parse_contained(cabinet.get("contained"))[0], [200, 201])
+
+
+def circuit_box(o: int, component: str) -> list[str]:
+    """Return a circuit box (ID o+30) with one component item and one inner wire item."""
+    box_inner = (
+        f.contained([[o + 31]], 2)
+        + f.contained([[o + 32]], 2)
+        + '<CircuitBox Locked="False"><InputNode pos="0,0" />'
+        '<Component id="0" position="1,1" backingitemid="0,0" usedresource="fpgacircuit" />'
+        '<Wire id="0" backingitemid="0,0" prefab="redwire"><From name="signal_in0" target="" />'
+        '<To name="signal_in1" target="0" /></Wire></CircuitBox>'
+    )
+    return [
+        f.item(o + 30, "circuitbox", "120,90,16,16", box_inner),
+        f.cargo(o + 31, component),
+        f.cargo(o + 32, "redwire"),
+    ]
+
+
+class TestCircuitBox(unittest.TestCase):
+    """Circuit boxes are merged as units."""
+
+    def test_changed_box_replaced_as_unit_order_kept(self) -> None:
+        camp = campaign(extra=circuit_box(100, "andcomponent"))
+        new = f.sub(*f.design(0, extra=circuit_box(0, "orcomponent")))
+        base = f.sub(*f.design(500, extra=circuit_box(500, "andcomponent")))
+        result = run(camp, new, base)
+        box = f.one(result.root, "circuitbox")
+        self.assertEqual(box.get("ID"), "130")
+        self.assertEqual(f.by_ident(result.root, "andcomponent"), [])
+        comp = f.one(result.root, "orcomponent")
+        first = box.findall("ItemContainer")[0]
+        self.assertEqual(subxml.parse_contained(first.get("contained"))[0],
+                         [subxml.entity_id(comp)])
+        self.assertGreater(subxml.entity_id(comp), 201)
+        cbox = box.find("CircuitBox")
+        assert cbox is not None
+        tags = [c.tag for c in cbox]
+        self.assertLess(tags.index("Component"), tags.index("Wire"))
+        self.assertEqual(validate.check_circuit_box_order(result.root), [])
+        self.assertEqual(len(result.report.boxes_replaced), 1)
+
+    def test_unchanged_box_kept(self) -> None:
+        camp = campaign(extra=circuit_box(100, "andcomponent"))
+        new = f.sub(*f.design(0, extra=circuit_box(0, "andcomponent")))
+        base = f.sub(*f.design(500, extra=circuit_box(500, "andcomponent")))
+        result = run(camp, new, base)
+        self.assertEqual(f.one(result.root, "andcomponent").get("ID"), "131")
+        self.assertEqual(result.report.boxes_replaced, [])
+
+    def test_two_way_box_replaced_when_it_differs_from_campaign(self) -> None:
+        camp = campaign(extra=circuit_box(100, "andcomponent"))
+        new = f.sub(*f.design(0, extra=circuit_box(0, "orcomponent")))
+        result = run(camp, new)
+        self.assertEqual(f.by_ident(result.root, "andcomponent"), [])
+        self.assertEqual(len(f.by_ident(result.root, "orcomponent")), 1)
+
+
+class TestTwoWay(unittest.TestCase):
+    """Two-way merges (no base), the main path."""
+
+    def test_two_way_imports_new_and_keeps_campaign_values(self) -> None:
+        lamp = f.item(9, "lamp", "150,90,10,10", linked="5")
+        result = run(campaign(), f.sub(*f.design(0, capacity="200", extra=[lamp])))
+        self.assertEqual(result.report.mode, "two-way")
+        self.assertEqual(f.one(result.root, "lamp").get("linked"), "105")
+        power = f.one(result.root, "battery").find("PowerContainer")
+        assert power is not None
+        self.assertEqual(power.get("Capacity"), "100")  # no base: attributes keep the campaign's
+
+    def test_campaign_only_attachable_kept_non_attachable_dropped(self) -> None:
+        extra = [
+            f.item(300, "walllamp", "20,90,10,10"),
+            f.fixed(301, "oldpump", "60,90,10,10", f.contained([[302]])),
+            f.cargo(302, "wrench"),
+        ]
+        result = run(campaign(extra=extra), f.sub(*f.design(0)))
+        self.assertEqual(f.one(result.root, "walllamp").get("ID"), "300")
+        self.assertEqual(f.by_ident(result.root, "oldpump"), [])
+        self.assertEqual(result.report.leftovers, {"wrench": 1})
+        self.assertIn("walllamp", result.report.player_kept[0])
+        self.assertIn("oldpump", result.report.unmatched_dropped[0])
+
+    def test_drop_unmatched_drops_attachable(self) -> None:
+        extra = [f.item(300, "walllamp", "20,90,10,10")]
+        result = run(campaign(extra=extra), f.sub(*f.design(0)), drop=True)
+        self.assertEqual(f.by_ident(result.root, "walllamp"), [])
+        self.assertEqual(len(result.report.unmatched_dropped), 1)
+
+    def test_campaign_only_wire_kept(self) -> None:
+        camp = campaign()
+        # A second campaign wire on the junction box's free pin.
+        jb = f.one(camp, "junctionbox")
+        out_pin = next(p for p in subxml.pins(jb) if p.get("name") == "power_out")
+        ET.SubElement(out_pin, "link", {"w": "400", "i": "0"})
+        camp.append(ET.fromstring(f.wire(400, "orangewire")))
+        result = run(camp, f.sub(*f.design(0)))
+        self.assertEqual(f.one(result.root, "orangewire").get("ID"), "400")
+        self.assertEqual(link_ws(f.one(result.root, "junctionbox"), "power_out"), [400])
+
+    def test_campaign_only_structure_dropped(self) -> None:
+        for base in (None, f.sub(*f.design(500))):
+            camp = campaign(extra=[f.wall(300, "390,100,10,100")])
+            result = run(camp, f.sub(*f.design(0)), base)
+            self.assertEqual(len([e for e in result.root if e.tag == "Structure"]), 1)
+            self.assertTrue(any("not in the new design" in r for r in result.report.removed))
+
+    def test_new_structure_imported_and_waypoints_owned_by_new(self) -> None:
+        new = f.design(0, extra=[f.wall(9, "390,100,10,100"), f.waypoint(10, 250, 50, links=[3])])
+        new[2] = f.waypoint(3, 150, 50, links=[2, 10])
+        result = run(campaign(), f.sub(*new))
+        self.assertEqual(len([e for e in result.root if e.tag == "Structure"]), 2)
+        wp = next(e for e in result.root if e.tag == "WayPoint" and e.get("x") == "150")
+        added = next(e for e in result.root if e.tag == "WayPoint" and e.get("x") == "250")
+        self.assertEqual(subxml.linkedto_ids(wp), [102, subxml.entity_id(added)])
+        self.assertEqual(subxml.linkedto_ids(added), [103])
+
+
+class TestMoves(unittest.TestCase):
+    """A designer-moved item is paired, not duplicated."""
+
+    def test_move_two_way(self) -> None:
+        new = f.sub(*f.design(0, cabinet=("cabinet", "320,90,40,40")))
+        result = run(campaign(), new)
+        cabinet = f.one(result.root, "cabinet")
+        self.assertEqual(cabinet.get("ID"), "107")
+        self.assertEqual(cabinet.get("rect"), "320,90,40,40")
+        container = cabinet.find("ItemContainer")
+        assert container is not None
+        self.assertEqual(subxml.parse_contained(container.get("contained"))[0], [200, 201])
+        self.assertEqual(len(result.report.moved), 1)
+        self.assertEqual(result.crate_ids, frozenset())
+
+    def test_move_three_way(self) -> None:
+        new = f.sub(*f.design(0, cabinet=("cabinet", "320,90,40,40")))
+        result = run(campaign(), new, f.sub(*f.design(500)))
+        cabinet = f.one(result.root, "cabinet")
+        self.assertEqual((cabinet.get("ID"), cabinet.get("rect")), ("107", "320,90,40,40"))
+        self.assertEqual(len(result.report.moved), 1)
+        self.assertEqual(result.report.removed, [])
+
+    def test_nearest_pairing(self) -> None:
+        two_old = [f.item(300, "lamp", "10,90,4,4"), f.item(301, "lamp", "380,90,4,4")]
+        two_new = [f.item(9, "lamp", "370,90,4,4"), f.item(10, "lamp", "20,90,4,4")]
+        result = run(campaign(extra=two_old), f.sub(*f.design(0, extra=two_new)))
+        lamps = {el.get("ID"): el.get("rect") for el in f.by_ident(result.root, "lamp")}
+        self.assertEqual(lamps, {"300": "20,90,4,4", "301": "370,90,4,4"})
+
+
+class TestRefusalsAndLimits(unittest.TestCase):
+    """Refusals, the ID limit and validation."""
+
+    def test_linked_submarine_refused(self) -> None:
+        camp = campaign(extra=['<LinkedSubmarine ID="400" filepath="x" />'])
+        with self.assertRaisesRegex(MergeError, "LinkedSubmarine"):
+            run(camp, f.sub(*f.design(0)))
+
+    def test_id_limit(self) -> None:
+        lamps = [f.item(9, "lamp", "150,90,10,10"), f.item(10, "lamp2", "160,90,10,10")]
+        near = [f.cargo(65529, "crowbar", "50,50,4,4")]
+        ok = run(campaign(extra=near), f.sub(*f.design(0, extra=lamps[:1])))
+        self.assertEqual(f.one(ok.root, "lamp").get("ID"), "65530")
+        with self.assertRaisesRegex(MergeError, "out of entity IDs"):
+            run(campaign(extra=near), f.sub(*f.design(0, extra=lamps)))
+
+    def test_validation_catches_dangling_reference(self) -> None:
+        result = run(campaign(), f.sub(*f.design(0)))
+        f.one(result.root, "battery").set("linked", "9999")
+        errors = validate.check_ids_and_refs(result.root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("9999", errors[0])
+        with self.assertRaisesRegex(MergeError, "validation failed"):
+            validate.validate_or_raise(result.root, SubModel.build(campaign()), result.crate_ids)
+
+    def test_validation_catches_lost_cargo(self) -> None:
+        result = run(campaign(), f.sub(*f.design(0)))
+        result.root.remove(f.by_ident(result.root, "oxygentank")[0])
+        errors = validate.check_conservation(result.root, SubModel.build(campaign()), frozenset())
+        self.assertEqual(errors, ["cargo oxygentank: campaign has 2, result has 1"])
+
+    def test_root_keeps_campaign_state(self) -> None:
+        new = f.sub(*f.design(0), checkval="2", lowfuel="true", price="500")
+        result = run(campaign(), new)
+        self.assertEqual(result.root.get("checkval"), "1")
+        self.assertEqual(result.root.get("lowfuel"), "false")
+        self.assertEqual(result.root.get("price"), "500")
+
+
+if __name__ == "__main__":
+    unittest.main()

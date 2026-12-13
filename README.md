@@ -1,2 +1,132 @@
 # Baro-Campaign-Sub-Updater
-Update a Barotrauma campaign save's submarine to a newer version of its design, keeping the campaign's cargo, damage and upgrades.
+
+Update a Barotrauma campaign save's submarine to a newer version of its design, keeping the
+campaign's cargo, damage and upgrades.
+
+A campaign keeps its own copy of your submarine inside the `.save` file. When the sub's designer
+publishes a new version (a Workshop update, or your own edit in the sub editor), the campaign keeps
+the old design forever. This tool merges the new design into the campaign's copy. It works for any
+sub: vanilla, Workshop or self-made, modded items included.
+
+**Back up first, and close the game.** The tool never touches your save unless you pass `--apply`,
+and even then it makes a backup first, but a copy of your own costs nothing.
+
+## What it does
+
+- Takes the new design's walls, hulls, gaps and waypoints (players can't build those).
+- Adds items and wires the designer added, and removes ones the designer removed (when it can tell,
+  see "Base" below).
+- Moves items the designer moved, keeping the campaign's item (and what is inside it).
+- Keeps everything the campaign did to the sub: cargo, item condition, upgrades, water and oxygen,
+  battery charge, switch and door states, purchased item swaps, and items you attached yourself.
+- Replaces a circuit box as a whole when the designer changed it.
+- Puts cargo that lost its place (its cabinet was removed, or its room is gone) into metal crates at
+  the sub's cargo spawn point, and lists it in the report.
+- Never imports the designer's starting stock: your campaign already has its own.
+- Checks the result before writing anything: unique IDs, no broken references, every piece of your
+  cargo still present, wires linked at most twice, circuit boxes in loadable order.
+
+## What it doesn't do
+
+- Docked shuttles (subs with a `LinkedSubmarine`) are refused.
+- Multiplayer saves use the same file format but are untested.
+- It doesn't know pin wire limits or item sizes (that needs game data): the report warns when a pin
+  ends up with more wires than before, and every leftover goes into a crate.
+- Modded items need their mods enabled in game, as for any sub.
+
+## Install
+
+Python 3.10 or newer, no other dependencies.
+
+    pip install .
+    baro-sub-update --help
+
+or run it from this folder without installing:
+
+    python -m subupdater --help
+
+## Where saves live
+
+- Windows: `%LOCALAPPDATA%/Daedalic Entertainment GmbH/Barotrauma`
+- Linux: `~/.local/share/Daedalic Entertainment GmbH/Barotrauma`
+- macOS: `~/Library/Application Support/Daedalic Entertainment GmbH/Barotrauma`
+
+Multiplayer saves are in the `Multiplayer/` folder inside it. A custom save path set in the game's
+settings overrides these.
+
+## Usage
+
+    baro-sub-update list "My Campaign.save"
+    baro-sub-update update "My Campaign.save" --new "path/to/New Version.sub" --sub "My Sub.sub"
+    baro-sub-update update "My Campaign.save" --new "path/to/New Version.sub" --sub "My Sub.sub" --apply
+
+- `list` shows the save's files, and for each sub its name and entity counts.
+- `update` is a dry run by default: it writes `<save>.updated.save` beside the original and prints a
+  report. Read the report, then run it again with `--apply` to replace the original.
+- `--sub` is needed when the save holds several subs (every sub you own is in the save).
+- `--apply` refuses while the game is running, backs the save up to
+  `<save>.before-sub-update-<date_time>.save`, checks the save hasn't changed since it was read,
+  writes it atomically and checks the written file.
+- `--report <file>` also writes the report to a file.
+- `--drop-unmatched` also removes attachable items that are in the campaign but not in the new
+  design (by default they are kept, see below).
+- `merge --campaign <sub> --new <sub> [--base <sub>] --out <file>` does the same merge on bare `.sub`
+  or XML files. The output is gzipped when `--out` ends in `.sub`, plain XML otherwise.
+
+## Base: the old design
+
+The merge is better with a **base**: the version of the design your campaign started on. With it,
+the tool can tell what the designer changed from what you changed (three-way merge). Without it, it
+has to guess (two-way merge).
+
+Most players have no base: Steam replaces the Workshop copy when the sub updates. So:
+
+1. **Take snapshots.** Run this once now, and again before you subscribe to updates:
+
+       baro-sub-update snapshot
+
+   It copies every sub in your installed Workshop mods (and, with `--game-dir <game folder>`, your
+   `LocalMods`) into `<save folder>/SubUpdater/snapshots/`, with an `index.json` saying where each
+   came from. It's cheap, and it keeps every version you ever had.
+2. **The stored base.** After a successful `--apply`, the tool stores the new design as
+   `<save>.subupdater/<sub>.sub`, so the next update has a base.
+3. **Automatic choice.** Without `--base`, the tool looks at the stored base and at the snapshots of
+   the same sub, scores each by how much of your campaign's design it contains, and uses the best
+   one scoring at least 98% (skipping a copy identical to the new design). The report says which
+   base it used, or "no base found: two-way merge". `--base none` forces a two-way merge.
+
+You can also give a base by hand with `--base <old.sub>`: an old copy from
+`WorkshopMods/Installed/<id>` before it updates, or one from the sub's git history.
+
+### What a two-way merge can't know
+
+- Without a base, "the designer removed this item" looks the same as "the player added this item".
+  Items you could have attached yourself (anything with an attachable holder) and wires are kept and
+  listed as "kept: player may have placed it"; other campaign items that aren't in the new design are
+  removed, and their contents go to crates.
+- A designer's change to an item's settings (not its position) isn't applied without a base, because
+  it can't be told apart from the campaign's own changes.
+- An attachable item you removed comes back only if the designer still has it.
+- A circuit box is replaced with the designer's when it differs from the campaign's, which also
+  resets values its memory components learned in play.
+
+## Report
+
+The report lists the input counts, design changes applied (added, removed, moved, attribute changes,
+circuit boxes replaced), player changes respected, leftovers by item, designer stock skipped,
+references removed and warnings. Read it before `--apply`.
+
+## Exit codes
+
+`0` success, `1` the merge or its validation failed (nothing written), `2` bad usage.
+
+## Development
+
+    python -m unittest discover -s tests -v
+
+An opt-in acceptance test runs on a real save when `SUBUPDATER_ACCEPT_DIR` points at a folder holding
+`campaign.save`, `base.sub`, `new.sub` and `expected.sub`. Never commit game, campaign or save files.
+
+## License
+
+MIT for the code (see `LICENSE`).

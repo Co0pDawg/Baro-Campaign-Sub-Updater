@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "baro-sub-updater"
+version = "0.1.0"
+description = "Merge a new Barotrauma submarine design into a campaign save's copy of the sub."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+baro-sub-update = "subupdater.cli:main"
+
+[dependency-groups]
+dev = ["ruff", "mypy"]
+
+[tool.setuptools]
+packages = ["subupdater"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.mypy]
+strict = true
+python_version = "3.10"

@@ -1,0 +1,631 @@
+"""Merge a new sub design into a campaign's copy of the sub.
+
+Three-way with a base (the design the campaign started from), two-way without.
+See README.md for the rules; the spec's ownership table is in `_decide_items`.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import xml.etree.ElementTree as ET
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+
+from subupdater import leftovers, subxml, units, validate
+from subupdater import model as m
+from subupdater.errors import MergeError
+from subupdater.match import Matching, match, match_internals, match_keyed, match_wires
+from subupdater.report import Report
+from subupdater.state import ROOT_STATE_ATTRIBUTES, STATE_ATTRIBUTES, is_state_child
+
+MAP_TAGS = frozenset({"Structure", "Hull", "Gap", "WayPoint"})
+
+
+@dataclass(frozen=True)
+class MergeOptions:
+    """Switches that change the merge."""
+
+    drop_unmatched: bool = False
+    base_note: str = ""
+
+
+@dataclass
+class MergeResult:
+    """The merged sub and what happened."""
+
+    root: ET.Element
+    report: Report
+    crate_ids: frozenset[int]
+
+
+@dataclass
+class _Pair:
+    """A campaign entity kept and merged with its new counterpart."""
+
+    new_id: int
+    base: ET.Element | None
+    base_to_new: Mapping[int, int]
+    # True when the campaign element stands in for the base (map structure and
+    # two-way moves): then new cannot express a removal, so an attribute or
+    # child missing from new keeps the campaign's.
+    base_is_campaign: bool = False
+
+
+@dataclass
+class _Plan:
+    pairs: dict[int, _Pair] = field(default_factory=dict)
+    imports: set[int] = field(default_factory=set)
+    dropped: set[int] = field(default_factory=set)
+    replaced_boxes: set[int] = field(default_factory=set)
+
+
+def merge(
+    campaign: ET.Element,
+    new: ET.Element,
+    base: ET.Element | None = None,
+    options: MergeOptions | None = None,
+) -> MergeResult:
+    """Merge `new` into `campaign`, using `base` when given.
+
+    Args:
+        campaign: The campaign's sub root (not modified).
+        new: The new design's root (not modified).
+        base: The design the campaign started from, or None for two-way.
+        options: Merge switches.
+
+    Returns:
+        The merged root, its report and the leftover crate IDs.
+
+    Raises:
+        MergeError: An input embeds a LinkedSubmarine, IDs run out, or the
+            result fails validation.
+    """
+    opts = options or MergeOptions()
+    return _Merger(campaign, new, base, opts).run()
+
+
+class _Merger:
+    def __init__(
+        self,
+        campaign: ET.Element,
+        new: ET.Element,
+        base: ET.Element | None,
+        options: MergeOptions,
+    ) -> None:
+        self.c = m.SubModel.build(campaign)
+        self.n = m.SubModel.build(new)
+        self.b = m.SubModel.build(base) if base is not None else None
+        for name, model in (("campaign", self.c), ("new", self.n), ("base", self.b)):
+            if model is not None and model.has_linked_submarine():
+                raise MergeError(
+                    f"the {name} sub embeds a LinkedSubmarine (a docked shuttle); "
+                    "v1 cannot merge subs with linked submarines"
+                )
+        self.opts = options
+        self.report = Report(
+            mode="three-way" if self.b is not None else "two-way", base_note=options.base_note
+        )
+        self.plan = _Plan()
+        self.id_map: dict[int, int] = {}
+        self.cn = Matching()
+        self.bn = Matching()
+        self.bc = Matching()
+
+    # ------------------------------------------------------------------ run
+    def run(self) -> MergeResult:
+        self._count_inputs()
+        self.cn = match_keyed(self.c, self.n)
+        if self.b is not None:
+            self.bn = match(self.b, self.n)
+            self.bc = match(self.b, self.c)
+        self._warn_count_diffs()
+        self._decide_items()
+        self._pair_moves()
+        match_wires(self.c, self.n, self.cn)
+        match_internals(self.c, self.n, self.cn)
+        self._decide_rest()
+        self._decide_boxes()
+        self._assign_ids()
+        out = self._build()
+        crate_ids = leftovers.place(out, self.c, self.n, self.report, self._next_id)
+        self._remove_dangling(out)
+        self._merge_root(out)
+        subxml.set_tails(out)
+        validate.validate_or_raise(out, self.c, frozenset(crate_ids))
+        return MergeResult(root=out, report=self.report, crate_ids=frozenset(crate_ids))
+
+    def _count_inputs(self) -> None:
+        for name, model in (("campaign", self.c), ("new", self.n), ("base", self.b)):
+            if model is None:
+                continue
+            counts: Counter[str] = Counter()
+            for eid in model.order:
+                counts[model.by_id[eid].tag] += 1
+                counts[f"({model.kind[eid]})"] += 1
+            self.report.inputs[name] = counts
+        for eid in self.n.order:
+            if self.n.is_cargo(eid):
+                self.report.stock_skipped[self.n.by_id[eid].get("identifier", "")] += 1
+
+    def _warn_count_diffs(self) -> None:
+        for label, matching in (("campaign/new", self.cn), ("base/new", self.bn)):
+            for key, a, b in matching.count_diffs:
+                self.report.warnings.append(
+                    f"key {key} occurs {a} time(s) vs {b} time(s) ({label}); paired in order"
+                )
+
+    # ------------------------------------------------------------- decisions
+    def _cel(self, cid: int) -> ET.Element:
+        return self.c.by_id[cid]
+
+    def _nel(self, nid: int) -> ET.Element:
+        return self.n.by_id[nid]
+
+    def _decide_items(self) -> None:
+        """Apply the ownership table to non-wire design entities.
+
+        B = in base, N = in new, C = in campaign:
+        B N C -> merge; - N C -> keep campaign; - N - -> import;
+        B N - -> player removed (map structure is still imported);
+        B - C -> designer removed; - - C -> player-placed check (later).
+        Map structure (Structure, Hull, Gap, WayPoint) is owned by new.
+        """
+        three = self.b is not None
+        for nid in self.n.ids_of(m.DESIGN, m.BOX):
+            el = self._nel(nid)
+            cid = self.cn.b_to_a.get(nid)
+            bid = self.bn.b_to_a.get(nid) if three else None
+            if cid is not None:
+                self.plan.pairs[cid] = self._pair_for(cid, nid, bid, el.tag)
+            elif bid is not None and el.tag not in MAP_TAGS:
+                self.report.player_removed.append(m.key_text(el))
+            else:
+                self.plan.imports.add(nid)
+
+    def _pair_for(self, cid: int, nid: int, bid: int | None, tag: str) -> _Pair:
+        if tag in MAP_TAGS:
+            # New owns map structure: compare new with the campaign itself.
+            return _Pair(nid, self._cel(cid), self.cn.a_to_b, base_is_campaign=True)
+        if self.b is not None and bid is not None:
+            return _Pair(nid, self.b.by_id[bid], self.bn.a_to_b)
+        # No base evidence: base equals new, so the campaign is kept.
+        return _Pair(nid, None, {})
+
+    def _unmatched_campaign_items(self) -> list[int]:
+        return [
+            cid
+            for cid in self.c.ids_of(m.DESIGN, m.BOX)
+            if cid not in self.cn.a_to_b and self._cel(cid).tag == "Item"
+        ]
+
+    def _pair_moves(self) -> None:
+        """Pair a campaign-only item with a new-only one of the same identifier."""
+        camp = self._unmatched_campaign_items()
+        new_ids = [
+            nid
+            for nid in self.plan.imports
+            if self._nel(nid).tag == "Item"
+            and (self.b is None or nid not in self.bn.b_to_a)
+        ]
+        candidates: list[tuple[float, int, int]] = []
+        for cid in camp:
+            c_el = self._cel(cid)
+            c_pos = subxml.centre_of(c_el)
+            for nid in new_ids:
+                n_el = self._nel(nid)
+                if n_el.get("identifier") != c_el.get("identifier"):
+                    continue
+                n_pos = subxml.centre_of(n_el)
+                if c_pos is None or n_pos is None:
+                    continue
+                candidates.append((math.dist(c_pos, n_pos), cid, nid))
+        used_c: set[int] = set()
+        used_n: set[int] = set()
+        for _, cid, nid in sorted(candidates):
+            if cid in used_c or nid in used_n:
+                continue
+            used_c.add(cid)
+            used_n.add(nid)
+            self.plan.imports.discard(nid)
+            self.cn.pair(cid, nid)
+            bid = self.bc.b_to_a.get(cid) if self.b is not None else None
+            if self.b is not None and bid is not None:
+                pair = _Pair(nid, self.b.by_id[bid], self.bn.a_to_b)
+            else:
+                pair = _Pair(nid, self._cel(cid), self.cn.a_to_b, base_is_campaign=True)
+            self.plan.pairs[cid] = pair
+            self.report.moved.append(
+                f"{m.key_text(self._cel(cid))} -> rect {self._nel(nid).get('rect', '')}"
+            )
+
+    def _decide_rest(self) -> None:
+        """Decide wires, campaign-only entities and the player-placed check."""
+        three = self.b is not None
+        for nid in self.n.ids_of(m.WIRE):
+            cid = self.cn.b_to_a.get(nid)
+            bid = self.bn.b_to_a.get(nid) if three else None
+            if cid is not None:
+                self.plan.pairs[cid] = _Pair(nid, None, {})
+            elif bid is not None:
+                self.report.player_removed.append(m.key_text(self._nel(nid)))
+            else:
+                self.plan.imports.add(nid)
+        for cid in self.c.ids_of(m.DESIGN, m.BOX, m.WIRE):
+            if cid in self.plan.pairs:
+                continue
+            el = self._cel(cid)
+            label = m.key_text(el)
+            if el.tag in MAP_TAGS:
+                self.plan.dropped.add(cid)
+                self.report.removed.append(f"{label} (not in the new design)")
+                continue
+            if three and cid in self.bc.b_to_a:
+                self.plan.dropped.add(cid)
+                self.report.removed.append(label)
+                continue
+            placeable = self.c.kind[cid] == m.WIRE or m.is_attachable(el)
+            if placeable and not self.opts.drop_unmatched:
+                self.report.player_kept.append(label)
+            else:
+                self.plan.dropped.add(cid)
+                self.report.unmatched_dropped.append(label)
+
+    def _decide_boxes(self) -> None:
+        """Replace a circuit box unit when the designer changed it.
+
+        Three-way: changed when the base unit differs from the new unit (a box
+        not in base counts as unchanged). Two-way: changed when the campaign
+        unit differs from the new unit.
+        """
+        for cid, pair in self.plan.pairs.items():
+            if self.c.kind[cid] != m.BOX or self.n.kind.get(pair.new_id) != m.BOX:
+                continue
+            new_sig = units.unit_signature(self.n, pair.new_id)
+            if self.b is not None:
+                bid = self.bn.b_to_a.get(pair.new_id, self.bc.b_to_a.get(cid))
+                changed = bid is not None and units.unit_signature(self.b, bid) != new_sig
+            else:
+                changed = units.unit_signature(self.c, cid) != new_sig
+            if changed:
+                self.plan.replaced_boxes.add(cid)
+                self.report.boxes_replaced.append(m.key_text(self._cel(cid)))
+        for cid in self.c.ids_of(m.INTERNAL):
+            box = self.c.box_of[cid]
+            if box in self.plan.dropped or box in self.plan.replaced_boxes:
+                self.plan.dropped.add(cid)
+        for nid in self.n.ids_of(m.INTERNAL):
+            box = self.n.box_of[nid]
+            camp_box = self.cn.b_to_a.get(box)
+            if box in self.plan.imports or camp_box in self.plan.replaced_boxes:
+                self.plan.imports.add(nid)
+
+    # ------------------------------------------------------------------ IDs
+    def _assign_ids(self) -> None:
+        for cid, pair in self.plan.pairs.items():
+            self.id_map[pair.new_id] = cid
+        for nid, cid in self.cn.b_to_a.items():
+            if cid not in self.plan.dropped and nid not in self.plan.imports:
+                self.id_map.setdefault(nid, cid)
+        self._next = self.c.max_id() + 1
+        for nid in self.n.order:
+            if nid in self.plan.imports:
+                self.id_map[nid] = self._next_id()
+
+    def _next_id(self) -> int:
+        value = self._next
+        if value > subxml.MAX_ID:
+            raise MergeError(
+                f"out of entity IDs: the merged sub needs an ID above {subxml.MAX_ID}"
+            )
+        self._next += 1
+        return value
+
+    # ---------------------------------------------------------------- build
+    def _build(self) -> ET.Element:
+        out = ET.Element(self.c.root.tag, dict(self.c.root.attrib))
+        self.origin_c: dict[int, ET.Element] = {}
+        self.origin_n: dict[int, ET.Element] = {}
+        for child in self.c.root:
+            if child.tag not in subxml.ENTITY_TAGS:
+                out.append(copy.deepcopy(child))
+                continue
+            cid = subxml.entity_id(child)
+            if cid in self.plan.dropped:
+                continue
+            pair = self.plan.pairs.get(cid)
+            if cid in self.plan.replaced_boxes and pair is not None:
+                el = self._replaced_box(cid, pair.new_id)
+            else:
+                el = copy.deepcopy(child)
+                if pair is not None and pair.base is not None:
+                    self._merge_entity(el, pair)
+            self.origin_c[cid] = child
+            if pair is not None:
+                self.origin_n[cid] = self._nel(pair.new_id)
+            out.append(el)
+        for nid in self.n.order:
+            if nid not in self.plan.imports:
+                continue
+            src = self._nel(nid)
+            el = copy.deepcopy(src)
+            new_id = self.id_map[nid]
+            el.set("ID", str(new_id))
+            subxml.map_refs(el, self._import_mapper(m.key_text(src)))
+            self.origin_n[new_id] = src
+            out.append(el)
+            if self.n.kind[nid] not in (m.INTERNAL,):
+                self.report.added.append(m.key_text(src))
+        self._rebuild_wiring(out)
+        return out
+
+    def _import_mapper(self, label: str) -> Callable[[int, str], int | None]:
+        def mapper(ref: int, kind: str) -> int | None:
+            if kind == "link":
+                return ref  # links are rebuilt from scratch
+            if ref in self.id_map:
+                return self.id_map[ref]
+            if self.n.is_cargo(ref):
+                return None  # designer stock is never imported
+            self.report.references_removed.append(f"{label}: {kind} -> new ID {ref}")
+            return None
+
+        return mapper
+
+    def _replaced_box(self, cid: int, nid: int) -> ET.Element:
+        camp = self._cel(cid)
+        el = copy.deepcopy(self._nel(nid))
+        el.set("ID", str(cid))
+        for name in STATE_ATTRIBUTES:
+            value = camp.get(name)
+            if value is not None and name != "contained":
+                el.set(name, value)
+        for child in list(el):
+            if is_state_child(child.tag):
+                el.remove(child)
+        for child in camp:
+            if is_state_child(child.tag):
+                el.append(copy.deepcopy(child))
+        subxml.map_refs(el, self._import_mapper(m.key_text(camp)))
+        return el
+
+    # ------------------------------------------------------ attribute merge
+    def _merge_entity(self, out: ET.Element, pair: _Pair) -> None:
+        assert pair.base is not None
+        new = self._nel(pair.new_id)
+        label = m.key_text(out)
+        self._merge_refs(out, pair.base, new, pair.base_to_new, label)
+        self._merge_element(out, pair.base, new, label, "", out, pair.base_is_campaign)
+
+    def _merge_element(
+        self,
+        out: ET.Element,
+        base: ET.Element,
+        new: ET.Element,
+        label: str,
+        path: str,
+        entity: ET.Element,
+        lenient: bool,
+    ) -> None:
+        names = list(out.attrib) + [k for k in new.attrib if k not in out.attrib]
+        for name in names:
+            if name in STATE_ATTRIBUTES or (out is entity and name == "ID"):
+                continue
+            if out is entity and subxml.is_ref_attribute(entity, name):
+                continue
+            b_val, n_val = base.get(name), new.get(name)
+            if _same_value(name, b_val, n_val) or (lenient and n_val is None):
+                continue
+            old = out.get(name)
+            if _same_value(name, old, n_val):
+                continue
+            if n_val is None:
+                del out.attrib[name]
+            else:
+                out.set(name, n_val)
+            self.report.attribute_changes.append(f"{label} {path}{name}: {old!r} -> {n_val!r}")
+        self._merge_children(out, base, new, label, path, entity, lenient)
+
+    def _merge_children(
+        self,
+        out: ET.Element,
+        base: ET.Element,
+        new: ET.Element,
+        label: str,
+        path: str,
+        entity: ET.Element,
+        lenient: bool,
+    ) -> None:
+        o_kids = _keyed_children(out)
+        b_kids = _keyed_children(base)
+        n_kids = _keyed_children(new)
+        keys = list(o_kids) + [k for k in n_kids if k not in o_kids]
+        for key in keys:
+            o, b, n = o_kids.get(key), b_kids.get(key), n_kids.get(key)
+            child_path = f"{path}{key[0]}[{key[1]}]/"
+            if o is not None and b is not None and n is not None:
+                self._merge_element(o, b, n, label, child_path, entity, lenient)
+            elif o is not None and b is not None and n is None and not lenient:
+                out.remove(o)
+                self.report.attribute_changes.append(f"{label} {child_path}: removed")
+            elif o is None and b is None and n is not None:
+                added = copy.deepcopy(n)
+                for link in added.iter("link"):
+                    link.set("w", "0")
+                _insert_like(out, added, new, n)
+                self._strip_new_refs(added)
+                self.report.attribute_changes.append(f"{label} {child_path}: added")
+
+    def _strip_new_refs(self, el: ET.Element) -> None:
+        for container in el.iter("ItemContainer"):
+            slots = subxml.parse_contained(container.get("contained"))
+            container.set(
+                "contained",
+                subxml.format_contained([[self.id_map[i] for i in s if i in self.id_map] for s in slots]),
+            )
+        for pin in list(el.iter("input")) + list(el.iter("output")):
+            for link in list(pin.findall("link")):
+                pin.remove(link)
+
+    def _merge_refs(
+        self,
+        out: ET.Element,
+        base: ET.Element,
+        new: ET.Element,
+        base_to_new: Mapping[int, int],
+        label: str,
+    ) -> None:
+        def canon(ids: Iterable[int], mapping: Mapping[int, int] | None) -> Counter[object]:
+            if mapping is None:
+                return Counter(ids)
+            return Counter(mapping.get(i, ("unmatched", i)) for i in ids)
+
+        def translate(ids: Iterable[int], kind: str) -> list[int]:
+            result: list[int] = []
+            for i in ids:
+                if i in self.id_map:
+                    result.append(self.id_map[i])
+                elif not self.n.is_cargo(i):
+                    self.report.references_removed.append(f"{label}: {kind} -> new ID {i}")
+            return result
+
+        b_linked = subxml.parse_id_list(base.get("linked"))
+        n_linked = subxml.parse_id_list(new.get("linked"))
+        if canon(b_linked, base_to_new) != canon(n_linked, None):
+            ids = translate(n_linked, "linked")
+            if ids:
+                out.set("linked", ",".join(str(i) for i in ids))
+            elif "linked" in out.attrib:
+                del out.attrib["linked"]
+            self.report.attribute_changes.append(f"{label} linked: rewired")
+        if out.tag != "WayPoint":
+            return
+        b_to = subxml.linkedto_ids(base)
+        n_to = subxml.linkedto_ids(new)
+        if canon(b_to, base_to_new) != canon(n_to, None):
+            subxml.set_linkedto_ids(out, translate(n_to, "linkedto"))
+            self.report.attribute_changes.append(f"{label} linkedto: rewired")
+        for name in ("ladders", "gap"):
+            b_one = [i for i in [subxml.to_int(base.get(name))] if i > 0]
+            n_one = [i for i in [subxml.to_int(new.get(name))] if i > 0]
+            if canon(b_one, base_to_new) != canon(n_one, None):
+                ids = translate(n_one, name)
+                if ids:
+                    out.set(name, str(ids[0]))
+                elif name in out.attrib:
+                    del out.attrib[name]
+                self.report.attribute_changes.append(f"{label} {name}: rewired")
+
+    # --------------------------------------------------------------- wiring
+    def _rebuild_wiring(self, out: ET.Element) -> None:
+        out_ids = {subxml.entity_id(el) for el in out}
+        campaign_ids = set(self.origin_c)
+        imported_wires = {nid for nid in self.plan.imports if self.n.kind.get(nid) == m.WIRE}
+        for el in out:
+            eid = subxml.entity_id(el)
+            camp_src = self.origin_c.get(eid)
+            new_src = self.origin_n.get(eid)
+            camp_pins = _pin_links(camp_src)
+            new_pins = _pin_links(new_src)
+            seen: set[str] = set()
+            for pin in subxml.pins(el):
+                name = pin.get("name", "")
+                seen.add(name)
+                for link in list(pin.findall("link")):
+                    pin.remove(link)
+                c_links = camp_pins.get(name, [])
+                n_links = new_pins.get(name, [])
+                kept = [
+                    (w, i) for w, i in c_links if w in campaign_ids and w in out_ids
+                ]
+                added = [(self.id_map[w], i) for w, i in n_links if w in imported_wires]
+                for w, i in kept + added:
+                    link = ET.SubElement(pin, "link", {"w": str(w), "i": i})
+                    link.tail = pin.text
+                if len(kept) + len(added) > max(len(c_links), len(n_links)):
+                    self.report.warnings.append(
+                        f"{m.key_text(el)} pin {name}: {len(kept) + len(added)} links, more "
+                        f"than campaign ({len(c_links)}) or new ({len(n_links)}); check the "
+                        "pin's wire limit in game"
+                    )
+            for name, links in camp_pins.items():
+                if name not in seen and any(w in out_ids for w, _ in links):
+                    self.report.warnings.append(
+                        f"{m.key_text(el)} lost pin {name}; its campaign wires are unlinked"
+                    )
+
+    # ------------------------------------------------------------- cleanups
+    def _remove_dangling(self, out: ET.Element) -> None:
+        out_ids = {subxml.entity_id(el) for el in out}
+        for el in out:
+            label = m.key_text(el)
+
+            def mapper(ref: int, kind: str, label: str = label) -> int | None:
+                if ref in out_ids:
+                    return ref
+                self.report.references_removed.append(f"{label}: {kind} -> ID {ref}")
+                return None
+
+            subxml.map_refs(el, mapper)
+
+    def _merge_root(self, out: ET.Element) -> None:
+        attrs = dict(self.n.root.attrib)
+        for name in ROOT_STATE_ATTRIBUTES:
+            if name in self.c.root.attrib:
+                attrs[name] = self.c.root.attrib[name]
+            else:
+                attrs.pop(name, None)
+        if "previewimage" not in self.c.root.attrib:
+            attrs.pop("previewimage", None)
+        if self.n.root.get("name") != self.c.root.get("name"):
+            self.report.warnings.append(
+                f"new design is named {self.n.root.get('name')!r}; kept the campaign's name "
+                f"{self.c.root.get('name')!r} so the save still finds the sub"
+            )
+        out.attrib.clear()
+        out.attrib.update(attrs)
+
+
+def _same_value(name: str, a: str | None, b: str | None) -> bool:
+    if a is None or b is None:
+        return a is b
+    if name in ("Tags", "items"):
+        return sorted(a.split(",")) == sorted(b.split(","))
+    return a == b
+
+
+def _keyed_children(el: ET.Element) -> dict[tuple[str, int], ET.Element]:
+    result: dict[tuple[str, int], ET.Element] = {}
+    counts: Counter[str] = Counter()
+    for child in el:
+        if is_state_child(child.tag) or child.tag == "link":
+            continue
+        result[(child.tag, counts[child.tag])] = child
+        counts[child.tag] += 1
+    return result
+
+
+def _insert_like(out: ET.Element, added: ET.Element, new: ET.Element, n_child: ET.Element) -> None:
+    """Insert `added` into `out` after the counterpart of its preceding sibling in new."""
+    siblings = list(new)
+    idx = siblings.index(n_child)
+    out_kids = list(out)
+    for prev in reversed(siblings[:idx]):
+        same = [k for k in out_kids if k.tag == prev.tag]
+        if same:
+            out.insert(out_kids.index(same[-1]) + 1, added)
+            return
+    out.insert(0, added)
+
+
+def _pin_links(el: ET.Element | None) -> dict[str, list[tuple[int, str]]]:
+    result: dict[str, list[tuple[int, str]]] = {}
+    if el is None:
+        return result
+    for pin in subxml.pins(el):
+        links = [
+            (subxml.to_int(link.get("w")), link.get("i", "0")) for link in pin.findall("link")
+        ]
+        result.setdefault(pin.get("name", ""), []).extend(links)
+    return result
