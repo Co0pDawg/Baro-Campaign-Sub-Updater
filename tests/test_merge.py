@@ -316,6 +316,18 @@ class TestMoves(unittest.TestCase):
         self.assertEqual(len(result.report.moved), 1)
         self.assertEqual(result.report.removed, [])
 
+    def test_three_way_player_added_item_is_not_a_move(self) -> None:
+        player_lamp = f.item(300, "lamp", "20,90,10,10")
+        designer_lamp = f.item(9, "lamp", "250,90,10,10")
+        result = run(
+            campaign(extra=[player_lamp]),
+            f.sub(*f.design(0, extra=[designer_lamp])),
+            f.sub(*f.design(500)),
+        )
+        lamps = {el.get("rect"): el.get("ID") for el in f.by_ident(result.root, "lamp")}
+        self.assertEqual(lamps, {"20,90,10,10": "300", "250,90,10,10": "301"})
+        self.assertEqual(result.report.moved, [])
+
     def test_nearest_pairing(self) -> None:
         two_old = [f.item(300, "lamp", "10,90,4,4"), f.item(301, "lamp", "380,90,4,4")]
         two_new = [f.item(9, "lamp", "370,90,4,4"), f.item(10, "lamp", "20,90,4,4")]

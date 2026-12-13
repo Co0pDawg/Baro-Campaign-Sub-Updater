@@ -201,8 +201,14 @@ class _Merger:
         ]
 
     def _pair_moves(self) -> None:
-        """Pair a campaign-only item with a new-only one of the same identifier."""
+        """Pair a campaign-only item with a new-only one of the same identifier.
+
+        In three-way only items the designer changed qualify: the campaign item
+        must be in base and the new item must not.
+        """
         camp = self._unmatched_campaign_items()
+        if self.b is not None:
+            camp = [cid for cid in camp if cid in self.bc.b_to_a]
         new_ids = [
             nid
             for nid in self.plan.imports
