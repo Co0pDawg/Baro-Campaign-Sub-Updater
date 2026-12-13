@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -18,7 +19,7 @@ from subupdater import model as m
 from subupdater.errors import MergeError, UsageError
 from subupdater.report import Report
 from tests import fixtures as f
-from tests.test_merge import campaign, link_ws
+from tests.test_merge import add_link, campaign, link_ws
 
 GAMESESSION = b'\xef\xbb\xbf<?xml version="1.0"?>\r\n<Gamesession submarine="Test Sub" />'
 HINT = "To ignore it, run again with --base none"
@@ -506,6 +507,68 @@ class TestSnapshotAndAutoBase(_TempDirTest):
             self.assertIn(f"Design changes applied: {section}: 0", report)
         self.assertTrue(report.rstrip().endswith(HINT))
 
+    def _edit_sub(self, edit: Callable[[ET.Element], None]) -> None:
+        save = self.dir / "Run.save"
+        entries = container.read_save(save.read_bytes())
+        entry = next(e for e in entries if e.name == "Test Sub.sub")
+        root = subxml.parse_sub(entry.data)
+        edit(root)
+        data = gzip.compress(subxml.serialize_sub(root), mtime=0)
+        save.write_bytes(container.write_save(container.replace_entry(entries, entry.name, data)))
+
+    def test_player_changes_after_apply_survive_a_rerun(self) -> None:
+        """The stored base is trusted: no two-way check that would undo the player's changes."""
+        self._install("111", f.sub(*f.design(500, capacity="200")), "2.0")  # Steam's copy: new
+        run_cli("snapshot", "--data-dir", str(self.data_dir))
+        self.write_save()
+        self.write_sub("new.sub", f.sub(*f.design(0, capacity="200")))
+        code, _, err = self._update("--apply")
+        self.assertEqual(code, 0, err)
+
+        def play(root: ET.Element) -> None:
+            add_link(root, "junctionbox", "power_out", 900, 0)
+            add_link(root, "battery", "power_in", 900, 1)
+            root.append(ET.fromstring(f.wire(900, "orangewire")))
+            power = f.one(root, "battery").find("PowerContainer")
+            assert power is not None
+            power.set("Capacity", "250")
+
+        self._edit_sub(play)
+        code, out, err = self._update("--apply")
+        self.assertEqual(code, 0, err)
+        self.assertIn("(three-way merge)", out)
+        self.assertIn("(stored base, score", out)
+        self.assertIn("already up to date with this design", out)
+        self.assertNotIn("ignored candidate", out)
+        for section in ("added", "removed", "moved", "attribute changes", "circuit boxes replaced"):
+            self.assertIn(f"Design changes applied: {section}: 0", out)
+        entries = container.read_save((self.dir / "Run.save").read_bytes())
+        root = subxml.parse_sub(next(e for e in entries if e.name == "Test Sub.sub").data)
+        self.assertEqual(f.one(root, "orangewire").get("ID"), "900")
+        self.assertEqual(link_ws(f.one(root, "junctionbox"), "power_out"), [900])
+        self.assertEqual(link_ws(f.one(root, "battery"), "power_in"), [900])
+        power = f.one(root, "battery").find("PowerContainer")
+        assert power is not None
+        self.assertEqual(power.get("Capacity"), "250")
+
+    def test_stored_base_under_threshold_falls_through_to_snapshots(self) -> None:
+        self._install("111", f.sub(*f.design(500)), "1.0")
+        run_cli("snapshot", "--data-dir", str(self.data_dir))
+        self.write_save()
+        self.write_sub("new.sub", f.sub(*f.design(0, capacity="200")))
+        other = f.design(700)
+        other[0] = f.hull(701, "0,100,300,100")  # a different hull: under the threshold
+        stored = self.dir / "Run.subupdater" / "Test Sub.sub"
+        stored.parent.mkdir()
+        stored.write_bytes(f.gz_sub(f.sub(*other)))
+        code, out, err = self._update()
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"skipped stored base {stored}: score 0.7500 is under 0.98", out)
+        self.assertIn("(three-way merge)", out)
+        base_line = next(x for x in out.splitlines() if x.startswith("Base:"))
+        self.assertIn("snapshots", base_line)
+        self.assertNotIn("stored base,", base_line)
+
     def test_rewire_only_update_is_applied(self) -> None:
         self._install("111", f.sub(*f.design(500)), "1.0")
         run_cli("snapshot", "--data-dir", str(self.data_dir))
@@ -602,6 +665,12 @@ class TestSnapshotAndAutoBase(_TempDirTest):
         none = bases.choose_base(campaign(), new_root, [old], lambda: changes(0))
         self.assertIn("old.sub", none.note)
         self.assertEqual(calls, [3, 0])
+        trusted = bases.choose_base(
+            campaign(), new_root, [old], lambda: changes(5), stored=copy_of_new
+        )
+        self.assertIn("copy.sub (stored base", trusted.note)
+        self.assertTrue(trusted.up_to_date)
+        self.assertEqual(calls, [3, 0])  # the stored base needs no two-way check
 
     def test_below_threshold_falls_back_to_two_way(self) -> None:
         other = f.design(500)

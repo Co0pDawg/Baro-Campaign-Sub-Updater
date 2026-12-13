@@ -99,20 +99,24 @@ Most players have no base: Steam replaces the Workshop copy when the sub updates
    came from. It's cheap, and it keeps every version you ever had.
 2. **The stored base.** After a successful `--apply`, the tool stores the new design as
    `<save>.subupdater/<sub>.sub`, so the next update has a base.
-3. **Automatic choice.** Without `--base`, the tool looks at the stored base and at the snapshots of
-   the same sub, scores each by how closely it matches your campaign's design (the lower of the share
-   of the campaign found in it and the share of it found in the campaign, leaving out attachable
-   items), and uses the best one scoring at least 98%. On equal scores the stored base wins, and
-   otherwise the oldest snapshot wins. The report says which base it used, or "no base found:
-   two-way merge", lists any candidate it couldn't read ("skipped candidate"), and ends with a hint
-   when it picked a base itself: run again with `--base none` to ignore it.
-4. **Already up to date.** A candidate identical to the new design (including its wiring) proves
-   nothing by itself: a snapshot taken after Steam updated the sub looks just the same. So the tool
-   first runs a two-way merge of your campaign against the new design. Only when that changes nothing
-   does it use the candidate and report "already up to date with this design"; running an applied
-   update again is therefore safe. Otherwise it reports "ignored candidate ...: identical to the new
-   design, but the campaign still differs from it (N changes)" and uses an older base, or a two-way
-   merge. Snapshots taken before you update still give the best result (a three-way merge).
+3. **Automatic choice.** Without `--base`, the tool scores the stored base and the snapshots of the
+   same sub by how closely each matches your campaign's design (the lower of the share of the
+   campaign found in it and the share of it found in the campaign, leaving out attachable items).
+   The stored base is trusted: when it scores at least 98% it is used, ahead of every snapshot.
+   Otherwise (or when it can't be read) the report says so ("skipped stored base") and the tool uses
+   the best snapshot scoring at least 98%, the oldest on equal scores. The report says which base it
+   used, or "no base found: two-way merge", lists any snapshot it couldn't read ("skipped
+   candidate"), and ends with a hint when it picked a base itself: run again with `--base none` to
+   ignore it.
+4. **Already up to date.** When the stored base is identical to the new design (including its
+   wiring), the report says "already up to date with this design", and the three-way merge keeps
+   whatever you changed since (a wire you added, a setting you changed). Running an applied update
+   again is therefore safe. A snapshot identical to the new design proves nothing by itself: one taken
+   after Steam updated the sub looks just the same. So the tool first runs a two-way merge of your
+   campaign against the new design, and uses that snapshot ("already up to date") only when the merge
+   changes nothing. Otherwise it reports "ignored candidate ...: identical to the new design, but the
+   campaign still differs from it (N changes)" and uses an older snapshot, or a two-way merge.
+   Snapshots taken before you update still give the best result (a three-way merge).
 
 You can also give a base by hand with `--base <old.sub>`: an old copy from
 `WorkshopMods/Installed/<id>` before it updates, or one from the sub's git history.

@@ -4,11 +4,12 @@
 `<data dir>/SubUpdater/snapshots/<sha256>.sub` and records it in `index.json`,
 so a player keeps every version of a sub they ever had. Without `--base`, the
 updater scores each candidate against the campaign (see `score`) and uses the
-best one scoring at least BASE_THRESHOLD; on equal scores the earlier candidate
-wins (the stored base first, then snapshots oldest first). A candidate whose
-design is identical to the new one proves nothing on its own (a snapshot taken
-after Steam updated the sub looks just like that), so it is used only when a
-two-way merge of the campaign against the new design makes no design changes:
+best one scoring at least BASE_THRESHOLD; on equal scores the oldest snapshot
+wins. The stored base (written by the last successful `--apply` of exactly that
+design) is trusted: scoring at least BASE_THRESHOLD, it wins outright. A snapshot
+whose design is identical to the new one proves nothing on its own (a snapshot
+taken after Steam updated the sub looks just like that), so it is used only when
+a two-way merge of the campaign against the new design makes no design changes:
 the campaign is then already up to date. Otherwise it is ignored.
 """
 
@@ -203,25 +204,55 @@ class BaseChoice:
     automatic: bool = False  # chosen without --base (stored base or snapshot)
 
 
+def _stored_choice(
+    stored: Path, camp_model: m.SubModel, new_print: Counter[object]
+) -> BaseChoice | str:
+    """Return the stored base as the choice, or the reason it can't be used."""
+    try:
+        root = subxml.parse_sub(stored.read_bytes())
+    except OSError as err:
+        return f"skipped stored base {stored}: cannot read it ({err})"
+    except UsageError as err:
+        return f"skipped stored base {stored}: {err}"
+    cand = m.SubModel.build(root)
+    value = score(camp_model, cand)
+    if value < BASE_THRESHOLD:
+        return (
+            f"skipped stored base {stored}: score {value:.4f} is under {BASE_THRESHOLD}; "
+            "trying the snapshots"
+        )
+    return BaseChoice(
+        root,
+        f"{stored} (stored base, score {value:.4f})",
+        up_to_date=design_fingerprint(cand) == new_print,
+        automatic=True,
+    )
+
+
 def choose_base(
     campaign: ET.Element,
     new: ET.Element,
     candidates: Sequence[Path],
     two_way_changes: Callable[[], int | None],
+    stored: Path | None = None,
 ) -> BaseChoice:
-    """Pick the best base among candidate files.
+    """Pick the stored base when it fits, otherwise the best snapshot candidate.
 
-    A candidate whose design is identical to new is used only when a two-way
-    merge of the campaign against new makes no design changes (then it wins:
-    the campaign is already up to date); otherwise it is ignored and reported.
+    The stored base is trusted: when it reads, parses and scores at least
+    BASE_THRESHOLD it wins with no two-way check, and is up to date when its
+    design equals new. A snapshot whose design is identical to new is used only
+    when a two-way merge of the campaign against new makes no design changes
+    (then it wins: the campaign is already up to date); otherwise it is ignored
+    and reported.
 
     Args:
         campaign: The campaign sub root.
         new: The new design root.
-        candidates: Candidate base files, in priority order.
+        candidates: Snapshot files, oldest first.
         two_way_changes: Returns the number of design changes a two-way merge of
             the campaign against new makes, or None when that merge fails.
-            Called at most once, and only for a candidate identical to new.
+            Called at most once, and only for a snapshot identical to new.
+        stored: The stored base for this save entry, if there is one.
 
     Returns:
         The chosen base, a note for the report and notes on skipped or ignored
@@ -232,6 +263,11 @@ def choose_base(
     best: tuple[float, Path, ET.Element] | None = None
     proven: tuple[float, Path, ET.Element] | None = None
     notes: list[str] = []
+    if stored is not None:
+        trusted = _stored_choice(stored, camp_model, new_print)
+        if isinstance(trusted, BaseChoice):
+            return trusted
+        notes.append(trusted)
     ignored: list[Path] = []
     changes: int | None = None
     checked = False

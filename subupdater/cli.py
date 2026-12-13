@@ -160,13 +160,13 @@ def _resolve_base(
             return None
         return result.report.design_change_count()
 
-    candidates: list[Path] = []
     if stored is not None and stored.is_file():
-        candidates.append(stored)
         print(f"stored base found: {stored}")
+    else:
+        stored = None
     name = campaign.get("name", "")
-    candidates += bases.snapshot_candidates(args.data_dir or bases.default_data_dir(), name)
-    return bases.choose_base(campaign, new, candidates, two_way_changes)
+    candidates = bases.snapshot_candidates(args.data_dir or bases.default_data_dir(), name)
+    return bases.choose_base(campaign, new, candidates, two_way_changes, stored)
 
 
 def _options(args: argparse.Namespace, base_note: str = "") -> MergeOptions:

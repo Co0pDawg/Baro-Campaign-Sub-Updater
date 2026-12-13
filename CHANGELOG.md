@@ -18,11 +18,12 @@ First release.
 - Circuit boxes are compared by layout: the same layout keeps the campaign's box and memory and
   merges component settings; a different layout replaces the unit. Wiring is rebuilt; cargo that loses its place goes into crates at the
   cargo spawn.
-- Automatic base: the stored base from the last `--apply`, then snapshot-cache copies of the same sub,
-  scored both ways. A candidate identical to the new design (wiring included) is used, as "already
-  up to date", only when a two-way merge of the campaign changes nothing; otherwise it is ignored
-  and the report says why. Unreadable candidates are listed, and an automatic choice ends the report
-  with a hint to run again with `--base none`.
+- Automatic base: the stored base from the last `--apply` is trusted when it scores high enough (a
+  rerun keeps the player's changes since and says "already up to date"); otherwise the report says
+  why and snapshot-cache copies of the same sub are scored both ways. A snapshot identical to the new
+  design (wiring included) is used, as "already up to date", only when a two-way merge of the
+  campaign changes nothing; otherwise it is ignored and the report says why. Unreadable candidates
+  are listed, and an automatic choice ends the report with a hint to run again with `--base none`.
 - A new sub whose hull layout mostly differs from the campaign's is refused unless `--force`.
 - Save entry names that could escape the save folder are refused.
 - `--apply` refuses while the game runs (or when that can't be told, unless `--assume-closed`),
