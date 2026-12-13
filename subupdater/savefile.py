@@ -88,8 +88,9 @@ def apply(save: Path, original_hash: str, new_bytes: bytes, assume_closed: bool 
         The backup's path.
 
     Raises:
-        MergeError: The game is running (or may be), the save changed, or the
-            write could not be confirmed.
+        MergeError: The game is running (or may be), the save changed, the
+            backup or the write failed (an OSError, such as the game holding
+            the file), or the write could not be confirmed.
     """
     running = game_running()
     if running:
@@ -99,9 +100,27 @@ def apply(save: Path, original_hash: str, new_bytes: bytes, assume_closed: bool 
             "could not tell whether Barotrauma is running; close the game and pass "
             "--assume-closed to apply"
         )
-    saved = backup(save)
-    if sha256_of(save.read_bytes()) != original_hash:
-        raise MergeError("the save changed since it was read; nothing written")
+    try:
+        saved = backup(save)
+    except OSError as err:
+        raise MergeError(f"could not back up {save}: {err}; nothing written") from err
+    try:
+        if sha256_of(save.read_bytes()) != original_hash:
+            raise MergeError("the save changed since it was read; nothing written")
+        _replace(save, new_bytes)
+        written = save.read_bytes()
+    except OSError as err:
+        raise MergeError(
+            f"could not write {save}: {err}. Close the game (or whatever holds the file) and "
+            f"try again; if the save is damaged, restore it from the backup {saved}"
+        ) from err
+    if sha256_of(written) != sha256_of(new_bytes):
+        raise MergeError(f"the written save does not match; restore it from {saved}")
+    return saved
+
+
+def _replace(save: Path, new_bytes: bytes) -> None:
+    """Write new bytes to a temp file beside the save and move it into place."""
     fd, tmp_name = tempfile.mkstemp(dir=save.parent, prefix=f".{save.stem}.", suffix=".tmp")
     tmp = Path(tmp_name)
     try:
@@ -113,9 +132,6 @@ def apply(save: Path, original_hash: str, new_bytes: bytes, assume_closed: bool 
     finally:
         if tmp.exists():
             tmp.unlink()
-    if sha256_of(save.read_bytes()) != sha256_of(new_bytes):
-        raise MergeError(f"the written save does not match; restore it from {saved}")
-    return saved
 
 
 def store_base(save: Path, entry_name: str, new_sub_bytes: bytes) -> Path:

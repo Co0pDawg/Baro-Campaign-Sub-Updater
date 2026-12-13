@@ -12,7 +12,9 @@ class Report:
 
     mode: str = "two-way"
     base_note: str = ""
+    base_notes: list[str] = field(default_factory=list)  # candidates skipped or ignored
     up_to_date: bool = False
+    auto_base: bool = False  # the base was chosen automatically: end with a hint
     inputs: dict[str, Counter[str]] = field(default_factory=dict)
     added: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
@@ -28,11 +30,28 @@ class Report:
     references_removed: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
+    def design_change_count(self) -> int:
+        """Return how many design changes the merge made.
+
+        Counts everything added, removed (wires included), moved, changed or
+        replaced, the campaign items dropped and the leftover crates created.
+        """
+        lists = (
+            self.added,
+            self.removed,
+            self.moved,
+            self.attribute_changes,
+            self.boxes_replaced,
+            self.unmatched_dropped,
+        )
+        return sum(len(items) for items in lists) + self.crates
+
     def render(self) -> str:
         """Return the report as plain text."""
         lines: list[str] = [f"Sub update report ({self.mode} merge)"]
         if self.base_note:
             lines.append(f"Base: {self.base_note}")
+        lines.extend(self.base_notes)
         if self.up_to_date:
             lines.append("Status: already up to date with this design (base equals new)")
         lines.append("")
@@ -56,6 +75,11 @@ class Report:
         _counter(lines, "Designer stock skipped (not imported)", self.stock_skipped)
         _section(lines, "References removed", self.references_removed)
         _section(lines, "Warnings", self.warnings)
+        if self.auto_base:
+            lines.append("")
+            lines.append(
+                "The base was chosen automatically. To ignore it, run again with --base none"
+            )
         return "\n".join(lines) + "\n"
 
 

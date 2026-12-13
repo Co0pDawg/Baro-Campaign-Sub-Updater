@@ -69,6 +69,8 @@ settings overrides these.
   `<save>.before-sub-update-<date_time>.save`, checks the save hasn't changed since it was read,
   writes it atomically and checks the written file. When it can't tell whether the game is running
   (the process list can't be read), it refuses unless you close the game and add `--assume-closed`.
+  If the save can't be written (for example the game still holds it), it stops with an error that
+  names the backup. `--out` can't be the save itself together with `--apply`.
 - `--report <file>` also writes the report to a file.
 - `--drop-unmatched` also removes attachable items that are in the campaign but not in the new
   design (by default they are kept, see below).
@@ -100,14 +102,17 @@ Most players have no base: Steam replaces the Workshop copy when the sub updates
 3. **Automatic choice.** Without `--base`, the tool looks at the stored base and at the snapshots of
    the same sub, scores each by how closely it matches your campaign's design (the lower of the share
    of the campaign found in it and the share of it found in the campaign, leaving out attachable
-   items), and uses the best one scoring at least 98%. On equal scores the stored base wins, a
-   snapshot identical to the new design loses to an older one, and otherwise the oldest snapshot
-   wins. The report says which base it used, or "no base found: two-way merge". `--base none`
-   forces a two-way merge.
-4. **Already up to date.** When the chosen base is identical to the new design, the merge changes
-   nothing and the report says "already up to date with this design". Running an applied update again
-   is therefore safe. A snapshot taken only after the update (with no older one) also counts as
-   identical, so take snapshots before you update.
+   items), and uses the best one scoring at least 98%. On equal scores the stored base wins, and
+   otherwise the oldest snapshot wins. The report says which base it used, or "no base found:
+   two-way merge", lists any candidate it couldn't read ("skipped candidate"), and ends with a hint
+   when it picked a base itself: run again with `--base none` to ignore it.
+4. **Already up to date.** A candidate identical to the new design (including its wiring) proves
+   nothing by itself: a snapshot taken after Steam updated the sub looks just the same. So the tool
+   first runs a two-way merge of your campaign against the new design. Only when that changes nothing
+   does it use the candidate and report "already up to date with this design"; running an applied
+   update again is therefore safe. Otherwise it reports "ignored candidate ...: identical to the new
+   design, but the campaign still differs from it (N changes)" and uses an older base, or a two-way
+   merge. Snapshots taken before you update still give the best result (a three-way merge).
 
 You can also give a base by hand with `--base <old.sub>`: an old copy from
 `WorkshopMods/Installed/<id>` before it updates, or one from the sub's git history.

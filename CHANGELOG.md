@@ -19,10 +19,15 @@ First release.
   merges component settings; a different layout replaces the unit. Wiring is rebuilt; cargo that loses its place goes into crates at the
   cargo spawn.
 - Automatic base: the stored base from the last `--apply`, then snapshot-cache copies of the same sub,
-  scored both ways. A base identical to the new design means "already up to date" (no changes).
+  scored both ways. A candidate identical to the new design (wiring included) is used, as "already
+  up to date", only when a two-way merge of the campaign changes nothing; otherwise it is ignored
+  and the report says why. Unreadable candidates are listed, and an automatic choice ends the report
+  with a hint to run again with `--base none`.
 - A new sub whose hull layout mostly differs from the campaign's is refused unless `--force`.
 - Save entry names that could escape the save folder are refused.
 - `--apply` refuses while the game runs (or when that can't be told, unless `--assume-closed`),
-  backs the save up, re-checks its hash and writes atomically.
+  backs the save up, re-checks its hash and writes atomically. A failed write (such as the game
+  holding the file) is a clear error naming the backup; `--out` can't be the save with `--apply`.
+- Reports and `list` print on any console (characters it can't show become `?`).
 - Validation before anything is written: IDs, references, containers, cargo conservation, wires,
   circuit box order and an XML round trip.

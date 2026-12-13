@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 
-from subupdater import bases, leftovers, subxml, units, validate
+from subupdater import leftovers, subxml, units, validate
 from subupdater import model as m
 from subupdater.errors import MergeError
 from subupdater.match import Matching, match, match_internals, match_keyed, match_wires
@@ -138,9 +138,6 @@ class _Merger:
         if self.b is not None:
             self.bn = match(self.b, self.n)
             self.bc = match(self.b, self.c)
-            self.report.up_to_date = bases.design_fingerprint(self.b) == bases.design_fingerprint(
-                self.n
-            )
         self._warn_count_diffs()
         self._decide_items()
         self._pair_moves()

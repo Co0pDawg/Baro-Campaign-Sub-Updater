@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import io
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -11,7 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from subupdater import __version__, bases, container, savefile, subxml
-from subupdater.errors import SubUpdaterError, UsageError
+from subupdater.errors import MergeError, SubUpdaterError, UsageError
 from subupdater.merge import MergeOptions, MergeResult, merge
 
 
@@ -84,6 +85,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     Returns:
         The exit code.
     """
+    for stream in (sys.stdout, sys.stderr):
+        # Sub and entry names may not fit the console's code page (cp1252 on Windows).
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="replace")
     try:
         args = build_parser().parse_args(argv)
         handlers = {
@@ -136,38 +141,51 @@ def _pick_entry(entries: Sequence[container.SaveEntry], wanted: str | None) -> c
 
 
 def _resolve_base(
-    arg: str | None,
+    args: argparse.Namespace,
     campaign: ET.Element,
     new: ET.Element,
     stored: Path | None,
-    data_dir: Path | None,
 ) -> bases.BaseChoice:
+    arg: str | None = args.base
     if arg is not None and arg.lower() == "none":
         return bases.BaseChoice(None, "--base none: two-way merge")
     if arg is not None:
         path = Path(arg)
         return bases.BaseChoice(subxml.load_sub_file(path), f"{path} (given)")
+
+    def two_way_changes() -> int | None:
+        try:
+            result = merge(campaign, new, None, _options(args))
+        except MergeError:
+            return None
+        return result.report.design_change_count()
+
     candidates: list[Path] = []
     if stored is not None and stored.is_file():
         candidates.append(stored)
         print(f"stored base found: {stored}")
-    else:
-        stored = None
     name = campaign.get("name", "")
-    candidates += bases.snapshot_candidates(data_dir or bases.default_data_dir(), name)
-    return bases.choose_base(campaign, new, candidates, stored)
+    candidates += bases.snapshot_candidates(args.data_dir or bases.default_data_dir(), name)
+    return bases.choose_base(campaign, new, candidates, two_way_changes)
+
+
+def _options(args: argparse.Namespace, base_note: str = "") -> MergeOptions:
+    return MergeOptions(
+        drop_unmatched=args.drop_unmatched,
+        base_note=base_note,
+        keep_player_wires=args.keep_player_wires,
+        force=args.force,
+    )
 
 
 def _run_merge(
     campaign: ET.Element, new: ET.Element, choice: bases.BaseChoice, args: argparse.Namespace
 ) -> MergeResult:
-    options = MergeOptions(
-        drop_unmatched=args.drop_unmatched,
-        base_note=choice.note,
-        keep_player_wires=args.keep_player_wires,
-        force=args.force,
-    )
-    return merge(campaign, new, choice.root, options)
+    result = merge(campaign, new, choice.root, _options(args, choice.note))
+    result.report.base_notes.extend(choice.notes)
+    result.report.up_to_date = choice.up_to_date
+    result.report.auto_base = choice.automatic
+    return result
 
 
 def _emit_report(result: MergeResult, path: Path | None) -> None:
@@ -180,6 +198,8 @@ def _emit_report(result: MergeResult, path: Path | None) -> None:
 
 def _cmd_update(args: argparse.Namespace) -> int:
     save: Path = args.save
+    if args.apply and args.out is not None and args.out.resolve() == save.resolve():
+        raise UsageError("--out is the save itself; --apply already replaces it (drop --out)")
     raw = _read(save)
     original_hash = savefile.sha256_of(raw)
     entries = container.read_save(raw)
@@ -188,7 +208,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
     new_bytes = _read(args.new)
     new = subxml.parse_sub(new_bytes)
     stored = savefile.stored_base_path(save, entry.name)
-    choice = _resolve_base(args.base, campaign, new, stored, args.data_dir)
+    choice = _resolve_base(args, campaign, new, stored)
     result = _run_merge(campaign, new, choice, args)
     sub_data = gzip.compress(subxml.serialize_sub(result.root), mtime=0)
     new_raw = container.write_save(container.replace_entry(entries, entry.name, sub_data))
@@ -211,7 +231,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
 def _cmd_merge(args: argparse.Namespace) -> int:
     campaign = subxml.load_sub_file(args.campaign)
     new = subxml.load_sub_file(args.new)
-    choice = _resolve_base(args.base, campaign, new, None, args.data_dir)
+    choice = _resolve_base(args, campaign, new, None)
     result = _run_merge(campaign, new, choice, args)
     data = subxml.serialize_sub(result.root)
     out: Path = args.out

@@ -4,11 +4,12 @@
 `<data dir>/SubUpdater/snapshots/<sha256>.sub` and records it in `index.json`,
 so a player keeps every version of a sub they ever had. Without `--base`, the
 updater scores each candidate against the campaign (see `score`) and uses the
-best one scoring at least BASE_THRESHOLD. On equal scores a snapshot identical to
-the new design loses (attribute-only updates score the old and new design alike),
-and otherwise the earlier candidate wins (the stored base first, then snapshots
-oldest first). A candidate identical to
-the new design is a valid base: the campaign is then already up to date.
+best one scoring at least BASE_THRESHOLD; on equal scores the earlier candidate
+wins (the stored base first, then snapshots oldest first). A candidate whose
+design is identical to the new one proves nothing on its own (a snapshot taken
+after Steam updated the sub looks just like that), so it is used only when a
+two-way merge of the campaign against the new design makes no design changes:
+the campaign is then already up to date. Otherwise it is ignored.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import os
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -173,50 +174,73 @@ def score(campaign: m.SubModel, candidate: m.SubModel) -> float:
 
 
 def design_fingerprint(model: m.SubModel) -> Counter[object]:
-    """Return a comparable summary of a sub's design (IDs and state ignored)."""
+    """Return a comparable summary of a sub's design (IDs and state ignored).
+
+    Wires count by identifier plus their ends (each end item's key and pin
+    name), so a rewire-only update changes the fingerprint.
+    """
     result: Counter[object] = Counter()
     for eid in model.ids_of(m.DESIGN, m.BOX, m.INTERNAL):
         el = model.by_id[eid]
         result[(m.entity_key(el), units.canonical(el))] += 1
     for eid in model.ids_of(m.WIRE):
-        result[("wire", model.by_id[eid].get("identifier", ""))] += 1
+        ends = sorted(
+            (m.entity_key(model.by_id[item]) if item in model.by_id else ("missing",), pin)
+            for item, pin in model.wire_ends.get(eid, [])
+        )
+        result[("wire", model.by_id[eid].get("identifier", ""), tuple(ends))] += 1
     return result
 
 
 @dataclass(frozen=True)
 class BaseChoice:
-    """The base picked for a merge, or None for two-way."""
+    """The base picked for a merge (None for two-way) and what the report says about it."""
 
     root: ET.Element | None
     note: str
+    notes: tuple[str, ...] = ()  # candidates skipped or ignored, with the reason
+    up_to_date: bool = False  # the base is identical to new and the campaign already matches it
+    automatic: bool = False  # chosen without --base (stored base or snapshot)
 
 
 def choose_base(
     campaign: ET.Element,
     new: ET.Element,
     candidates: Sequence[Path],
-    stored: Path | None = None,
+    two_way_changes: Callable[[], int | None],
 ) -> BaseChoice:
     """Pick the best base among candidate files.
+
+    A candidate whose design is identical to new is used only when a two-way
+    merge of the campaign against new makes no design changes (then it wins:
+    the campaign is already up to date); otherwise it is ignored and reported.
 
     Args:
         campaign: The campaign sub root.
         new: The new design root.
         candidates: Candidate base files, in priority order.
-        stored: The stored base among them (what the last `--apply` merged), if any;
-            it is never ranked down for being identical to the new design.
+        two_way_changes: Returns the number of design changes a two-way merge of
+            the campaign against new makes, or None when that merge fails.
+            Called at most once, and only for a candidate identical to new.
 
     Returns:
-        The chosen base and a note for the report.
+        The chosen base, a note for the report and notes on skipped or ignored
+        candidates.
     """
     camp_model = m.SubModel.build(campaign)
     new_print = design_fingerprint(m.SubModel.build(new))
-    best: tuple[tuple[float, bool], Path, ET.Element] | None = None
+    best: tuple[float, Path, ET.Element] | None = None
+    proven: tuple[float, Path, ET.Element] | None = None
+    notes: list[str] = []
+    ignored: list[Path] = []
+    changes: int | None = None
+    checked = False
     seen: set[str] = set()
     for path in candidates:
         try:
             data = path.read_bytes()
-        except OSError:
+        except OSError as err:
+            notes.append(f"skipped candidate {path}: cannot read it ({err})")
             continue
         digest = hashlib.sha256(subxml.decompress_if_gzip(data)).hexdigest()
         if digest in seen:
@@ -224,15 +248,40 @@ def choose_base(
         seen.add(digest)
         try:
             root = subxml.parse_sub(data)
-        except UsageError:
+        except UsageError as err:
+            notes.append(f"skipped candidate {path}: {err}")
             continue
         cand = m.SubModel.build(root)
         value = score(camp_model, cand)
-        preferred = path == stored or design_fingerprint(cand) != new_print
-        rank = (value, preferred)
-        if value >= BASE_THRESHOLD and (best is None or rank > best[0]):
-            best = (rank, path, root)
-    if best is None:
-        return BaseChoice(None, "no base found: two-way merge")
-    (value, _), path, root = best
-    return BaseChoice(root, f"{path} (score {value:.4f})")
+        if value < BASE_THRESHOLD:
+            continue
+        if design_fingerprint(cand) == new_print:
+            if not checked:
+                changes = two_way_changes()
+                checked = True
+            if changes == 0:
+                if proven is None:
+                    proven = (value, path, root)
+            else:
+                ignored.append(path)
+            continue
+        if best is None or value > best[0]:
+            best = (value, path, root)
+    chosen = proven or best
+    used = "two-way" if chosen is None else str(chosen[1])
+    found = "the two-way merge failed" if changes is None else f"{changes} changes"
+    notes += [
+        f"ignored candidate {path}: identical to the new design, but the campaign still "
+        f"differs from it ({found}); used {used}"
+        for path in ignored
+    ]
+    if chosen is None:
+        return BaseChoice(None, "no base found: two-way merge", tuple(notes))
+    value, path, root = chosen
+    return BaseChoice(
+        root,
+        f"{path} (score {value:.4f})",
+        tuple(notes),
+        up_to_date=proven is not None,
+        automatic=True,
+    )

@@ -5,8 +5,10 @@ from __future__ import annotations
 import gzip
 import io
 import subprocess
+import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -14,10 +16,23 @@ from unittest import mock
 from subupdater import bases, cli, container, savefile, subxml
 from subupdater import model as m
 from subupdater.errors import MergeError, UsageError
+from subupdater.report import Report
 from tests import fixtures as f
-from tests.test_merge import campaign
+from tests.test_merge import campaign, link_ws
 
 GAMESESSION = b'\xef\xbb\xbf<?xml version="1.0"?>\r\n<Gamesession submarine="Test Sub" />'
+HINT = "To ignore it, run again with --base none"
+
+
+def rewired(o: int) -> ET.Element:
+    """Return the design with its wire moved from the junction box's power_in to power_out."""
+    root = f.sub(*f.design(o))
+    pins = {p.get("name"): p for p in subxml.pins(f.one(root, "junctionbox"))}
+    link = pins["power_in"].find("link")
+    assert link is not None
+    pins["power_in"].remove(link)
+    pins["power_out"].append(link)
+    return root
 
 
 def run_cli(*args: str) -> tuple[int, str, str]:
@@ -126,6 +141,8 @@ class TestContainer(_TempDirTest):
 
     def test_unsafe_entry_names_rejected(self) -> None:
         for name in (
+            "..",
+            "..pwned.sub",
             "..\\..\\pwned.sub",
             "../pwned.sub",
             "Sub/x.sub",
@@ -144,6 +161,19 @@ class TestContainer(_TempDirTest):
                 self.assertIn("unsafe entry name", err)
         with self.assertRaisesRegex(UsageError, "unsafe entry name"):
             savefile.stored_base_path(self.dir / "Run.save", "..\\pwned.sub")
+
+    def test_list_survives_a_cp1252_console(self) -> None:
+        name = "\u041f\u043e\u0434\u043b\u043e\u0434\u043a\u0430"  # Cyrillic
+        raw = f.make_save([(f"{name}.sub", f.gz_sub(f.sub(*f.design(0), name=name)))])
+        save = self.dir / "Cyrillic.save"
+        save.write_bytes(raw)
+        buffer = io.BytesIO()
+        console = io.TextIOWrapper(buffer, encoding="cp1252")
+        with mock.patch.object(sys, "stdout", console), mock.patch.object(sys, "stderr", console):
+            code = cli.main(["list", str(save)])
+            console.flush()
+        self.assertEqual(code, 0)
+        self.assertIn(b"sub '????????'", buffer.getvalue())
 
 
 class TestApply(_TempDirTest):
@@ -196,6 +226,47 @@ class TestApply(_TempDirTest):
         self.assertEqual(save.read_bytes(), original + b"changed")
         self.assertFalse((self.dir / "Run.subupdater").exists())
 
+    def test_out_equal_to_the_save_with_apply_is_a_usage_error(self) -> None:
+        save = self.write_save()
+        original = save.read_bytes()
+        new = self.write_sub("new.sub", f.sub(*f.design(0, capacity="200")))
+        with mock.patch.object(savefile, "game_running", return_value=False):
+            code, _, err = run_cli(
+                "update",
+                str(save),
+                "--new",
+                str(new),
+                "--sub",
+                "Test Sub.sub",
+                "--base",
+                "none",
+                "--apply",
+                "--out",
+                str(save),
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("--out is the save itself", err)
+        self.assertEqual(save.read_bytes(), original)
+        self.assertEqual(list(self.dir.glob("Run.before-sub-update-*.save")), [])
+        self.assertFalse((self.dir / "Run.subupdater").exists())
+
+    def test_permission_error_on_replace_names_the_backup(self) -> None:
+        with (
+            mock.patch.object(savefile, "game_running", return_value=False),
+            mock.patch.object(savefile.os, "replace", side_effect=PermissionError("in use")),
+        ):
+            code, err, save, original = self._apply()
+        self.assertEqual(code, 1)
+        backups = list(self.dir.glob("Run.before-sub-update-*.save"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), original)
+        self.assertIn("in use", err)
+        self.assertIn(str(backups[0]), err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(save.read_bytes(), original)
+        self.assertEqual(list(self.dir.glob(".Run.*.tmp")), [])
+        self.assertFalse((self.dir / "Run.subupdater").exists())
+
     def test_refuses_while_game_runs(self) -> None:
         with mock.patch.object(savefile, "game_running", return_value=True):
             code, err, save, original = self._apply()
@@ -231,6 +302,7 @@ class TestApply(_TempDirTest):
         self.assertIn("already up to date with this design", text)
         for section in ("added", "removed", "moved", "attribute changes", "circuit boxes replaced"):
             self.assertIn(f"Design changes applied: {section}: 0", text)
+        self.assertTrue(text.rstrip().endswith(HINT))
 
     def test_unknown_game_state_refuses_apply_unless_assumed_closed(self) -> None:
         with mock.patch.object(savefile, "game_running", return_value=None):
@@ -386,29 +458,107 @@ class TestSnapshotAndAutoBase(_TempDirTest):
         self.assertEqual(code, 0, err)
         self.assertIn("three-way merge", text)
         self.assertIn("score 1.0000", text)
+        self.assertIn(f"{HINT}\nwrote ", text)
         battery = f.one(subxml.load_sub_file(out), "battery").find("PowerContainer")
         assert battery is not None
         self.assertEqual(battery.get("Capacity"), "200")
 
-    def test_design_identical_snapshot_is_used(self) -> None:
+    def _update(self, *extra: str) -> tuple[int, str, str]:
+        with mock.patch.object(savefile, "game_running", return_value=False):
+            return run_cli(
+                "update",
+                str(self.dir / "Run.save"),
+                "--new",
+                str(self.dir / "new.sub"),
+                "--sub",
+                "Test Sub.sub",
+                "--data-dir",
+                str(self.data_dir),
+                *extra,
+            )
+
+    def test_snapshot_of_only_the_new_design_still_updates(self) -> None:
+        """Steam already updated the sub, so the only snapshot is the new design."""
         self._install("111", f.sub(*f.design(500, capacity="200")), "2.0")
         run_cli("snapshot", "--data-dir", str(self.data_dir))
-        camp = self.write_sub("camp.sub", campaign())
-        new = self.write_sub("new.sub", f.sub(*f.design(0, capacity="200")))
-        code, text, _ = run_cli(
-            "merge",
-            "--campaign",
-            str(camp),
-            "--new",
-            str(new),
-            "--out",
-            str(self.dir / "o.xml"),
-            "--data-dir",
-            str(self.data_dir),
-        )
-        self.assertEqual(code, 0)
+        save = self.write_save()
+        self.write_sub("new.sub", f.sub(*f.design(0, capacity="200")))
+        code, text, err = self._update("--apply")
+        self.assertEqual(code, 0, err)
+        self.assertIn("(two-way merge)", text)
+        self.assertNotIn("already up to date", text)
+        self.assertIn("ignored candidate", text)
+        self.assertIn("identical to the new design, but the campaign still differs", text)
+        self.assertIn("(1 changes); used two-way", text)
+        self.assertIn("Capacity: '100' -> '200'", text)
+        entry = next(e for e in container.read_save(save.read_bytes()) if e.name == "Test Sub.sub")
+        battery = f.one(subxml.parse_sub(entry.data), "battery").find("PowerContainer")
+        assert battery is not None
+        self.assertEqual(battery.get("Capacity"), "200")
+        self.assertNotIn(HINT, text)  # no base was used
+        # Re-running: the stored base (and the snapshot) now match, and nothing changes.
+        code, text, err = self._update("--report", str(self.dir / "again.txt"))
+        self.assertEqual(code, 0, err)
+        report = (self.dir / "again.txt").read_text(encoding="utf-8")
+        self.assertIn("already up to date with this design", report)
+        self.assertNotIn("ignored candidate", report)
+        for section in ("added", "removed", "moved", "attribute changes", "circuit boxes replaced"):
+            self.assertIn(f"Design changes applied: {section}: 0", report)
+        self.assertTrue(report.rstrip().endswith(HINT))
+
+    def test_rewire_only_update_is_applied(self) -> None:
+        self._install("111", f.sub(*f.design(500)), "1.0")
+        run_cli("snapshot", "--data-dir", str(self.data_dir))
+        self.write_save()
+        self.write_sub("new.sub", rewired(0))
+        report = self.dir / "r.txt"
+        code, _, err = self._update("--report", str(report))
+        self.assertEqual(code, 0, err)
+        text = report.read_text(encoding="utf-8")
         self.assertIn("three-way merge", text)
-        self.assertIn("already up to date with this design", text)
+        self.assertNotIn("already up to date", text)
+        self.assertNotIn("ignored candidate", text)
+        entry = next(
+            e
+            for e in container.read_save((self.dir / "Run.updated.save").read_bytes())
+            if e.name == "Test Sub.sub"
+        )
+        box = f.one(subxml.parse_sub(entry.data), "junctionbox")
+        self.assertEqual(link_ws(box, "power_in"), [])
+        self.assertEqual(len(link_ws(box, "power_out")), 1)
+
+    def test_fingerprint_covers_wiring(self) -> None:
+        plain = bases.design_fingerprint(m.SubModel.build(f.sub(*f.design(0))))
+        self.assertNotEqual(plain, bases.design_fingerprint(m.SubModel.build(rewired(0))))
+        self.assertEqual(plain, bases.design_fingerprint(m.SubModel.build(f.sub(*f.design(500)))))
+
+    def test_design_change_count_counts_every_change(self) -> None:
+        report = Report(player_kept=["kept"], player_removed=["gone"], warnings=["w"])
+        self.assertEqual(report.design_change_count(), 0)
+        for name in (
+            "added",
+            "removed",
+            "moved",
+            "attribute_changes",
+            "boxes_replaced",
+            "unmatched_dropped",
+        ):
+            with self.subTest(name):
+                self.assertEqual(Report(**{name: ["x"]}).design_change_count(), 1)  # type: ignore[arg-type]
+        self.assertEqual(Report(crates=2).design_change_count(), 2)
+
+    def test_bad_candidates_are_listed(self) -> None:
+        garbage = self.dir / "garbage.sub"
+        garbage.write_bytes(b"not a sub")
+        folder = self.dir / "folder.sub"
+        folder.mkdir()
+        old = self.write_sub("old.sub", f.sub(*f.design(500)))
+        new_root = f.sub(*f.design(0, capacity="200"))
+        choice = bases.choose_base(campaign(), new_root, [garbage, folder, old], lambda: 1)
+        self.assertIn("old.sub", choice.note)
+        self.assertEqual(len(choice.notes), 2)
+        self.assertTrue(choice.notes[0].startswith(f"skipped candidate {garbage}: "))
+        self.assertTrue(choice.notes[1].startswith(f"skipped candidate {folder}: cannot read"))
 
     def test_score_is_symmetric(self) -> None:
         camp = m.SubModel.build(f.sub(*f.design(100)))
@@ -418,17 +568,40 @@ class TestSnapshotAndAutoBase(_TempDirTest):
         self.assertAlmostEqual(bases.score(m.SubModel.build(newer), camp), 0.8)
         cand = self.dir / "newer.sub"
         cand.write_bytes(f.gz_sub(newer))
-        choice = bases.choose_base(camp.root, f.sub(*f.design(0)), [cand])
+        choice = bases.choose_base(camp.root, f.sub(*f.design(0)), [cand], lambda: 0)
         self.assertIsNone(choice.root)
 
-    def test_tie_prefers_an_older_design_over_a_copy_of_new(self) -> None:
+    def test_copy_of_new_is_used_only_when_two_way_changes_nothing(self) -> None:
         old = self.write_sub("old.sub", f.sub(*f.design(500)))
         new_root = f.sub(*f.design(0, capacity="200"))  # only a setting changed: equal scores
         copy_of_new = self.write_sub("copy.sub", new_root)
-        choice = bases.choose_base(campaign(), new_root, [copy_of_new, old])
+        calls: list[int] = []
+
+        def changes(n: int) -> int:
+            calls.append(n)
+            return n
+
+        choice = bases.choose_base(campaign(), new_root, [copy_of_new, old], lambda: changes(3))
         self.assertIn("old.sub", choice.note)
-        stored = bases.choose_base(campaign(), new_root, [copy_of_new, old], stored=copy_of_new)
-        self.assertIn("copy.sub", stored.note)
+        self.assertFalse(choice.up_to_date)
+        self.assertEqual(
+            choice.notes,
+            (
+                f"ignored candidate {copy_of_new}: identical to the new design, but the campaign "
+                f"still differs from it (3 changes); used {old}",
+            ),
+        )
+        proven = bases.choose_base(campaign(), new_root, [old, copy_of_new], lambda: changes(0))
+        self.assertIn("copy.sub", proven.note)
+        self.assertTrue(proven.up_to_date)
+        self.assertEqual(proven.notes, ())
+        self.assertEqual(calls, [3, 0])  # once per choice, only for the identical candidate
+        failed = bases.choose_base(campaign(), new_root, [copy_of_new], lambda: None)
+        self.assertIsNone(failed.root)
+        self.assertIn("(the two-way merge failed); used two-way", failed.notes[0])
+        none = bases.choose_base(campaign(), new_root, [old], lambda: changes(0))
+        self.assertIn("old.sub", none.note)
+        self.assertEqual(calls, [3, 0])
 
     def test_below_threshold_falls_back_to_two_way(self) -> None:
         other = f.design(500)
@@ -472,6 +645,7 @@ class TestSnapshotAndAutoBase(_TempDirTest):
         self.assertEqual(code, 0)
         self.assertIn("two-way merge", text)
         self.assertNotIn("three-way", text)
+        self.assertNotIn(HINT, text)
 
 
 class TestGzipHelpers(unittest.TestCase):

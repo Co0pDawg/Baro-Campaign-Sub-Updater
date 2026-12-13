@@ -482,6 +482,8 @@ class TestRefusalsAndLimits(unittest.TestCase):
         result.root.remove(f.by_ident(result.root, "oxygentank")[0])
         errors = validate.check_conservation(result.root, SubModel.build(campaign()), frozenset())
         self.assertEqual(errors, ["cargo oxygentank: campaign has 2, result has 1"])
+        everything = validate.validate(result.root, SubModel.build(campaign()), frozenset())
+        self.assertIn("cargo oxygentank: campaign has 2, result has 1", everything)
 
     def test_root_keeps_campaign_state(self) -> None:
         new = f.sub(*f.design(0), checkval="2", lowfuel="true", price="500")
