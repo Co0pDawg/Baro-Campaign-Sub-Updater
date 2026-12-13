@@ -19,7 +19,7 @@ from pathlib import Path
 from subupdater import cli, container, subxml
 from subupdater import model as m
 from subupdater.match import match
-from subupdater.state import STATE_ATTRIBUTES, is_state_child
+from subupdater.state import is_state_attribute, is_state_child
 
 ACCEPT_DIR = os.environ.get("SUBUPDATER_ACCEPT_DIR")
 
@@ -31,7 +31,11 @@ def _design_attrs(el: ET.Element) -> dict[str, str]:
     def walk(node: ET.Element, path: str) -> None:
         counts: Counter[str] = Counter()
         for name, value in node.attrib.items():
-            if name in STATE_ATTRIBUTES or name == "ID" or subxml.is_ref_attribute(el, name):
+            if (
+                is_state_attribute(node.tag, name)
+                or name == "ID"
+                or subxml.is_ref_attribute(el, name)
+            ):
                 continue
             if name in ("Tags", "items"):
                 value = ",".join(sorted(value.split(",")))
@@ -66,11 +70,18 @@ def compare_design(result: ET.Element, expected: ET.Element) -> dict[str, Counte
     }
     for eid in res.order:
         if res.is_design(eid) and eid not in pairs.a_to_b:
-            diffs["only in result"][f"{res.kind[eid]} {res.by_id[eid].get('identifier', res.by_id[eid].tag)}"] += 1
+            el = res.by_id[eid]
+            diffs["only in result"][f"{res.kind[eid]} {el.get('identifier', el.tag)}"] += 1
     for eid in exp.order:
         if exp.is_design(eid) and eid not in pairs.b_to_a:
-            diffs["only in expected"][f"{exp.kind[eid]} {exp.by_id[eid].get('identifier', exp.by_id[eid].tag)}"] += 1
+            el = exp.by_id[eid]
+            diffs["only in expected"][f"{exp.kind[eid]} {el.get('identifier', el.tag)}"] += 1
     for a_id, b_id in pairs.a_to_b.items():
+        a_ids = subxml.parse_id_list(res.by_id[a_id].get("linked"))
+        a_links = Counter(pairs.a_to_b.get(i, -i) for i in a_ids)
+        b_links = Counter(subxml.parse_id_list(exp.by_id[b_id].get("linked")))
+        if a_links != b_links:
+            diffs["attribute differs"][f"{res.by_id[a_id].tag} linked"] += 1
         a_attrs = _design_attrs(res.by_id[a_id])
         b_attrs = _design_attrs(exp.by_id[b_id])
         for key in set(a_attrs) | set(b_attrs):
@@ -78,6 +89,35 @@ def compare_design(result: ET.Element, expected: ET.Element) -> dict[str, Counte
                 path = key.split("/", 1)[-1] if "/" in key else key
                 diffs["attribute differs"][f"{res.by_id[a_id].tag} {_strip_ordinals(path)}"] += 1
     return diffs
+
+
+def missed_designer_changes(result: ET.Element, base: ET.Element, new: ET.Element) -> Counter[str]:
+    """Count designer changes (base -> new) that the result does not carry.
+
+    Args:
+        result: The merged sub.
+        base: The design the campaign started on.
+        new: The new design.
+
+    Returns:
+        "tag attribute path" -> count, for matched entities whose design
+        attribute differs between base and new but not as new has it in the result.
+    """
+    res, bas, nw = m.SubModel.build(result), m.SubModel.build(base), m.SubModel.build(new)
+    bn = match(bas, nw)
+    rn = match(res, nw)
+    missed: Counter[str] = Counter()
+    for b_id, n_id in bn.a_to_b.items():
+        r_id = rn.b_to_a.get(n_id)
+        if r_id is None:
+            continue
+        b_attrs = _design_attrs(bas.by_id[b_id])
+        n_attrs = _design_attrs(nw.by_id[n_id])
+        r_attrs = _design_attrs(res.by_id[r_id])
+        for key in set(b_attrs) | set(n_attrs):
+            if b_attrs.get(key) != n_attrs.get(key) and r_attrs.get(key) != n_attrs.get(key):
+                missed[f"{nw.by_id[n_id].tag} {_strip_ordinals(key.split('/', 1)[-1])}"] += 1
+    return missed
 
 
 def _strip_ordinals(path: str) -> str:
@@ -139,6 +179,14 @@ class TestAcceptance(unittest.TestCase):
             print(f"{category}: {sum(counts.values())}")
             for name, n in counts.most_common():
                 print(f"    {name} x{n}")
+        missed = missed_designer_changes(
+            result,
+            subxml.load_sub_file(folder / "base.sub"),
+            subxml.load_sub_file(folder / "new.sub"),
+        )
+        print(f"designer setting changes (base -> new) not in the result: {sum(missed.values())}")
+        for name, n in missed.most_common():
+            print(f"    {name} x{n}")
         camp_model = m.SubModel.build(campaign)
         camp_cargo = camp_model.cargo_identifiers()
         res_model = m.SubModel.build(result)

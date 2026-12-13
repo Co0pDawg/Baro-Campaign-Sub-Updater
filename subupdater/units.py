@@ -1,4 +1,9 @@
-"""Compare circuit box units (a CircuitBox item plus its component items)."""
+"""Compare circuit box units (a CircuitBox item plus its component items).
+
+A box's components are listed by `<Component backingitemid="slot,stack">`,
+an index into the box's first ItemContainer; its inner wire items sit in the
+second (CircuitBox.ComponentContainer / WireContainer, decompiled CircuitBox.cs).
+"""
 
 from __future__ import annotations
 
@@ -6,12 +11,12 @@ import xml.etree.ElementTree as ET
 
 from subupdater import model as m
 from subupdater import subxml
-from subupdater.state import STATE_ATTRIBUTES, is_state_child
+from subupdater.state import is_state_attribute, is_state_child
 
 Canon = tuple[object, ...]
 
-# Attributes that never describe the design of a box or its components.
-_IGNORED = frozenset({"ID", "rect", "linked"}) | STATE_ATTRIBUTES
+# Attributes that never describe the design of an element.
+_IGNORED = frozenset({"ID", "rect", "linked"})
 
 
 def _attr_value(name: str, value: str) -> str:
@@ -21,11 +26,12 @@ def _attr_value(name: str, value: str) -> str:
     return value
 
 
-def canonical(el: ET.Element) -> Canon:
+def canonical(el: ET.Element, skip_children: frozenset[str] = frozenset()) -> Canon:
     """Return an ID-free, state-free form of an element subtree.
 
     Args:
         el: The element.
+        skip_children: Child tags to leave out at this level.
 
     Returns:
         A nested tuple that is equal for two elements with the same design.
@@ -34,31 +40,82 @@ def canonical(el: ET.Element) -> Canon:
         sorted(
             (k, _attr_value(k, v))
             for k, v in el.attrib.items()
-            if k not in _IGNORED and not subxml.is_ref_attribute(el, k)
+            if k not in _IGNORED
+            and not is_state_attribute(el.tag, k)
+            and not subxml.is_ref_attribute(el, k)
         )
     )
     children = tuple(
-        canonical(child) for child in el if not is_state_child(child.tag) and child.tag != "link"
+        canonical(child)
+        for child in el
+        if not is_state_child(child.tag) and child.tag != "link" and child.tag not in skip_children
     )
     return (el.tag, attrs, children)
 
 
-def unit_signature(model: m.SubModel, box_id: int) -> Canon:
-    """Return a box unit's design signature: the box subtree plus its internals.
+def component_items(model: m.SubModel, box_id: int) -> list[int | None]:
+    """Return the item ID behind each `<Component>` of a box, in Component order.
 
     Args:
         model: The sub holding the box.
         box_id: The box item's ID.
 
     Returns:
-        A value equal for two units with the same design.
+        One entry per Component; None when its backing item is missing.
     """
-    containers: list[Canon] = []
-    for container in model.internals(box_id):
-        slots: list[Canon] = []
-        for slot in container:
-            slots.append(
-                tuple(canonical(model.by_id[i]) if i in model.by_id else ("missing",) for i in slot)
+    box = model.by_id[box_id].find("CircuitBox")
+    containers = model.internals(box_id)
+    slots = containers[0] if containers else []
+    result: list[int | None] = []
+    for comp in box.findall("Component") if box is not None else []:
+        parts = comp.get("backingitemid", "").split(",")
+        slot, stack = (subxml.to_int(p) for p in parts) if len(parts) == 2 else (-1, -1)
+        if 0 <= slot < len(slots) and 0 <= stack < len(slots[slot]):
+            result.append(slots[slot][stack])
+        else:
+            result.append(None)
+    return result
+
+
+def layout_signature(model: m.SubModel, box_id: int) -> Canon:
+    """Return a box unit's layout, ignoring play state.
+
+    The layout is the component items' identifiers with each `<Component>`'s id,
+    `usedresource` and `position`; the box wires (`prefab` and endpoints); the
+    input and output labels; and the box item's own design attributes.
+
+    Args:
+        model: The sub holding the box.
+        box_id: The box item's ID.
+
+    Returns:
+        A value equal for two units with the same layout.
+    """
+    el = model.by_id[box_id]
+    box = el.find("CircuitBox")
+    components: list[Canon] = []
+    wires: list[Canon] = []
+    labels: list[Canon] = []
+    if box is not None:
+        for comp, item_id in zip(box.findall("Component"), component_items(model, box_id)):
+            item = model.by_id.get(item_id) if item_id is not None else None
+            components.append(
+                (
+                    comp.get("id"),
+                    comp.get("usedresource"),
+                    comp.get("position"),
+                    item.get("identifier") if item is not None else None,
+                )
             )
-        containers.append(tuple(slots))
-    return (canonical(model.by_id[box_id]), tuple(containers))
+        for wire in box.findall("Wire"):
+            ends = tuple(
+                (end.tag, end.get("name"), end.get("target"))
+                for end in wire
+                if end.tag in ("From", "To")
+            )
+            wires.append((wire.get("prefab"), ends))
+        for node in box:
+            for label in node.findall("ConnectionLabelOverride"):
+                labels.append((node.tag, label.get("name"), label.get("value")))
+    own = canonical(el, skip_children=frozenset({"CircuitBox"}))
+    return (own, tuple(components), tuple(sorted(wires, key=repr)), tuple(sorted(labels, key=repr)))

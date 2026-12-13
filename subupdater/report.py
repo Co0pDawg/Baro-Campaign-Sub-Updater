@@ -43,8 +43,12 @@ class Report:
         _section(lines, "Design changes applied: attribute changes", self.attribute_changes)
         _section(lines, "Design changes applied: circuit boxes replaced", self.boxes_replaced)
         _section(lines, "Player changes respected: removed by the player", self.player_removed)
-        _section(lines, "Player changes respected: kept, player may have placed it", self.player_kept)
-        _section(lines, "Campaign design items not in the new design (dropped)", self.unmatched_dropped)
+        _section(
+            lines, "Player changes respected: campaign items kept (reason given)", self.player_kept
+        )
+        _section(
+            lines, "Campaign design items not in the new design (dropped)", self.unmatched_dropped
+        )
         _counter(lines, f"Leftovers ({self.crates} crate(s) at the cargo spawn)", self.leftovers)
         _counter(lines, "Designer stock skipped (not imported)", self.stock_skipped)
         _section(lines, "References removed", self.references_removed)

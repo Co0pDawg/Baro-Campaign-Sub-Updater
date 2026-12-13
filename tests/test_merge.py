@@ -134,14 +134,18 @@ class TestThreeWay(unittest.TestCase):
                 o + 5,
                 "junctionbox",
                 "100,90,20,20",
-                f.panel([("input", "power_in", [(o + 8, 0)]), ("output", "power_out", [(o + 9, 0)])]),
+                f.panel(
+                    [("input", "power_in", [(o + 8, 0)]), ("output", "power_out", [(o + 9, 0)])]
+                ),
             )
             ents[5] = f.item(
                 o + 6,
                 "battery",
                 "200,90,20,20",
                 '<PowerContainer Capacity="100" Charge="0" />'
-                + f.panel([("input", "power_in", [(o + 9, 1)]), ("output", "power_out", [(o + 8, 1)])]),
+                + f.panel(
+                    [("input", "power_in", [(o + 9, 1)]), ("output", "power_out", [(o + 8, 1)])]
+                ),
             )
             return [*ents, f.wire(o + 9, "redwire")]
 
@@ -164,9 +168,26 @@ class TestThreeWay(unittest.TestCase):
         self.assertEqual(f.by_ident(result.root, "bluewire"), [])
         self.assertEqual(link_ws(f.one(result.root, "junctionbox"), "power_in"), [])
 
+    def test_not_in_base_item_kept(self) -> None:
+        core = f.fixed(301, "reactorcore", "65,85,4,4")
+        result = run(campaign(extra=[core]), f.sub(*f.design(0)), f.sub(*f.design(500)))
+        self.assertEqual(f.one(result.root, "reactorcore").get("ID"), "301")
+        self.assertIn("not in base", result.report.player_kept[0])
+
+    def test_in_base_removed_by_designer_dropped(self) -> None:
+        core_c = f.fixed(301, "reactorcore", "65,85,4,4")
+        core_b = f.fixed(509, "reactorcore", "65,85,4,4")
+        result = run(campaign(extra=[core_c]), f.sub(*f.design(0)),
+                     f.sub(*f.design(500, extra=[core_b])))
+        self.assertEqual(f.by_ident(result.root, "reactorcore"), [])
+
     def test_designer_stock_is_not_imported(self) -> None:
         new = f.sub(
-            *f.design(0, cabinet_slots=[[20]], extra=[f.cargo(20, "smg"), f.cargo(21, "crowbar", "150,90,10,10")])
+            *f.design(
+                0,
+                cabinet_slots=[[20]],
+                extra=[f.cargo(20, "smg"), f.cargo(21, "crowbar", "150,90,10,10")],
+            )
         )
         result = run(campaign(), new, f.sub(*f.design(500)))
         self.assertEqual(f.by_ident(result.root, "smg"), [])
@@ -191,6 +212,31 @@ def circuit_box(o: int, component: str) -> list[str]:
         f.item(o + 30, "circuitbox", "120,90,16,16", box_inner),
         f.cargo(o + 31, component),
         f.cargo(o + 32, "redwire"),
+    ]
+
+
+def logic_box(o: int, value: str, timeframe: str, position: str = "1,1") -> list[str]:
+    """Return a circuit box (ID o+40) with a memory and an OR component, in Component order."""
+    box_inner = (
+        f.contained([[o + 41], [o + 42]], 4)
+        + f.contained([], 2)
+        + '<CircuitBox Locked="False">'
+        '<InputNode pos="0,0"><ConnectionLabelOverride name="signal_in0" value="IN" /></InputNode>'
+        f'<Component id="0" position="{position}" backingitemid="0,0" usedresource="fpgacircuit" />'
+        '<Component id="1" position="5,5" backingitemid="1,0" usedresource="fpgacircuit" />'
+        '<Wire id="0" backingitemid="" prefab="redwire"><From name="signal_out" target="0" />'
+        '<To name="signal_in1" target="1" /></Wire></CircuitBox>'
+    )
+    return [
+        f.item(o + 40, "circuitbox", "140,90,16,16", box_inner),
+        f.cargo(
+            o + 41,
+            "memorycomponent",
+            inner=f'<MemoryComponent Value="{value}" MaxValueLength="200" />',
+        ),
+        f.cargo(
+            o + 42, "orcomponent", inner=f'<OrComponent TimeFrame="{timeframe}" FalseOutput="x" />'
+        ),
     ]
 
 
@@ -225,6 +271,33 @@ class TestCircuitBox(unittest.TestCase):
         self.assertEqual(f.one(result.root, "andcomponent").get("ID"), "131")
         self.assertEqual(result.report.boxes_replaced, [])
 
+    def test_same_layout_keeps_memory_and_applies_setting(self) -> None:
+        camp = campaign(extra=logic_box(100, value="1", timeframe="1"))
+        new = f.sub(*f.design(0, extra=logic_box(0, value="0", timeframe="2")))
+        for base in (None, f.sub(*f.design(500, extra=logic_box(500, value="0", timeframe="1")))):
+            result = run(camp, new, base)
+            self.assertEqual(result.report.boxes_replaced, [])
+            memory = f.one(result.root, "memorycomponent")
+            self.assertEqual(memory.get("ID"), "141")
+            mem = memory.find("MemoryComponent")
+            assert mem is not None
+            self.assertEqual(mem.get("Value"), "1")
+            gate = f.one(result.root, "orcomponent").find("OrComponent")
+            assert gate is not None
+            self.assertEqual(gate.get("TimeFrame"), "2")
+
+    def test_changed_layout_replaced(self) -> None:
+        camp = campaign(extra=logic_box(100, value="1", timeframe="1"))
+        new = f.sub(*f.design(0, extra=logic_box(0, value="0", timeframe="1", position="9,9")))
+        for base in (None, f.sub(*f.design(500, extra=logic_box(500, value="0", timeframe="1")))):
+            result = run(camp, new, base)
+            self.assertEqual(len(result.report.boxes_replaced), 1)
+            memory = f.one(result.root, "memorycomponent")
+            self.assertGreater(subxml.entity_id(memory), 201)
+            mem = memory.find("MemoryComponent")
+            assert mem is not None
+            self.assertEqual(mem.get("Value"), "0")
+
     def test_two_way_box_replaced_when_it_differs_from_campaign(self) -> None:
         camp = campaign(extra=circuit_box(100, "andcomponent"))
         new = f.sub(*f.design(0, extra=circuit_box(0, "orcomponent")))
@@ -236,14 +309,48 @@ class TestCircuitBox(unittest.TestCase):
 class TestTwoWay(unittest.TestCase):
     """Two-way merges (no base), the main path."""
 
-    def test_two_way_imports_new_and_keeps_campaign_values(self) -> None:
+    def test_two_way_attribute_change_applied_state_kept(self) -> None:
         lamp = f.item(9, "lamp", "150,90,10,10", linked="5")
         result = run(campaign(), f.sub(*f.design(0, capacity="200", extra=[lamp])))
         self.assertEqual(result.report.mode, "two-way")
         self.assertEqual(f.one(result.root, "lamp").get("linked"), "105")
-        power = f.one(result.root, "battery").find("PowerContainer")
+        battery = f.one(result.root, "battery")
+        power = battery.find("PowerContainer")
         assert power is not None
-        self.assertEqual(power.get("Capacity"), "100")  # no base: attributes keep the campaign's
+        self.assertEqual(power.get("Capacity"), "200")  # new wins
+        self.assertEqual(power.get("Charge"), "40")  # state kept
+        self.assertEqual(battery.get("conditionpercentage"), "55")
+        wall = next(el for el in result.root if el.tag == "Structure")
+        self.assertIsNotNone(wall.find("Upgrade"))
+
+    def test_two_way_runtime_item_linked_from_kept_item_kept(self) -> None:
+        reactor_c = f.fixed(300, "reactor", "60,90,30,30", linked="301")
+        core = f.fixed(301, "reactorcore", "65,85,4,4")
+        reactor_n = f.fixed(9, "reactor", "60,90,30,30")
+        result = run(campaign(extra=[reactor_c, core]), f.sub(*f.design(0, extra=[reactor_n])))
+        self.assertEqual(f.one(result.root, "reactorcore").get("ID"), "301")
+        self.assertEqual(f.one(result.root, "reactor").get("linked"), "301")
+        self.assertTrue(any("reactorcore" in k and "referenced by" in k
+                            for k in result.report.player_kept))
+
+    def test_two_way_linked_keeps_campaign_links_and_adds_new(self) -> None:
+        camp = campaign(extra=[f.item(300, "lamp", "150,90,10,10", linked="106")])
+        new = f.sub(*f.design(0, extra=[f.item(9, "lamp", "150,90,10,10", linked="5")]))
+        result = run(camp, new)
+        self.assertEqual(f.one(result.root, "lamp").get("linked"), "106,105")
+
+    def test_three_way_linked_applies_designer_removal(self) -> None:
+        camp = campaign(extra=[f.item(300, "lamp", "150,90,10,10", linked="106,105")])
+        base = f.sub(*f.design(500, extra=[f.item(509, "lamp", "150,90,10,10", linked="506")]))
+        new = f.sub(*f.design(0, extra=[f.item(9, "lamp", "150,90,10,10", linked="7")]))
+        result = run(camp, new, base)
+        self.assertEqual(f.one(result.root, "lamp").get("linked"), "105,107")
+
+    def test_two_way_unlinked_non_attachable_dropped(self) -> None:
+        stray = f.fixed(301, "reactorcore", "65,85,4,4")
+        result = run(campaign(extra=[stray]), f.sub(*f.design(0)))
+        self.assertEqual(f.by_ident(result.root, "reactorcore"), [])
+        self.assertIn("not referenced", result.report.unmatched_dropped[0])
 
     def test_campaign_only_attachable_kept_non_attachable_dropped(self) -> None:
         extra = [

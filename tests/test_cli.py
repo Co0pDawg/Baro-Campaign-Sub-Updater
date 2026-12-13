@@ -77,7 +77,9 @@ class TestContainer(_TempDirTest):
         entries = container.read_save(self.write_save().read_bytes())
         tampered = container.replace_entry(entries, "gamesession.xml", b"<x/>")
         with self.assertRaises(MergeError):
-            container.assert_others_identical(entries, container.write_save(tampered), "Test Sub.sub")
+            container.assert_others_identical(
+                entries, container.write_save(tampered), "Test Sub.sub"
+            )
 
     def test_sub_required_with_several_subs(self) -> None:
         save = self.write_save()
@@ -90,7 +92,14 @@ class TestContainer(_TempDirTest):
         save = self.write_save(other=False)
         new = self.write_sub("new.sub", f.sub(*f.design(0)))
         code, _, err = run_cli(
-            "update", str(save), "--new", str(new), "--base", "none", "--data-dir", str(self.data_dir)
+            "update",
+            str(save),
+            "--new",
+            str(new),
+            "--base",
+            "none",
+            "--data-dir",
+            str(self.data_dir),
         )
         self.assertEqual(code, 0, err)
 
@@ -214,7 +223,9 @@ class TestSnapshotAndAutoBase(_TempDirTest):
         local = game / "LocalMods" / "Mine"
         local.mkdir(parents=True)
         (local / "Mine.sub").write_bytes(f.gz_sub(f.sub(*f.design(0), name="Mine")))
-        code, out, _ = run_cli("snapshot", "--data-dir", str(self.data_dir), "--game-dir", str(game))
+        code, out, _ = run_cli(
+            "snapshot", "--data-dir", str(self.data_dir), "--game-dir", str(game)
+        )
         self.assertEqual(code, 0)
         self.assertIn("found 2", out)
         cache = self.data_dir / "SubUpdater" / "snapshots"

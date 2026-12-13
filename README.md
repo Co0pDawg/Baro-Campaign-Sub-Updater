@@ -19,7 +19,8 @@ and even then it makes a backup first, but a copy of your own costs nothing.
 - Moves items the designer moved, keeping the campaign's item (and what is inside it).
 - Keeps everything the campaign did to the sub: cargo, item condition, upgrades, water and oxygen,
   battery charge, switch and door states, purchased item swaps, and items you attached yourself.
-- Replaces a circuit box as a whole when the designer changed it.
+- Replaces a circuit box as a whole when the designer changed its layout, and otherwise keeps it
+  with its memory, applying the designer's component settings.
 - Puts cargo that lost its place (its cabinet was removed, or its room is gone) into metal crates at
   the sub's cargo spawn point, and lists it in the report.
 - Never imports the designer's starting stock: your campaign already has its own.
@@ -101,14 +102,22 @@ You can also give a base by hand with `--base <old.sub>`: an old copy from
 ### What a two-way merge can't know
 
 - Without a base, "the designer removed this item" looks the same as "the player added this item".
-  Items you could have attached yourself (anything with an attachable holder) and wires are kept and
-  listed as "kept: player may have placed it"; other campaign items that aren't in the new design are
-  removed, and their contents go to crates.
-- A designer's change to an item's settings (not its position) isn't applied without a base, because
-  it can't be told apart from the campaign's own changes.
+  A campaign item that isn't in the new design is kept when you could have placed it (an attachable
+  item, or a wire) or when something kept still points at it (for example a core a machine spawned
+  and linked to itself); it is listed as "kept" with the reason. Other campaign items that aren't in
+  the new design are removed, and their contents go to crates. With a base, an item the base doesn't
+  have is always kept, and one the designer removed is removed.
+- Without a base, the new design's settings win on every matched item, except campaign state (damage,
+  charge, water, switch and door states, swaps, signal and memory values, and anything an upgrade
+  changed). Settings you changed in play that aren't campaign state, such as a label's text, go back
+  to the designer's.
+- Links between items (`linked`) are merged: the campaign keeps its own links and gains the
+  designer's new ones.
 - An attachable item you removed comes back only if the designer still has it.
-- A circuit box is replaced with the designer's when it differs from the campaign's, which also
-  resets values its memory components learned in play.
+- A circuit box is compared by its layout (components, their places, its wires and connection
+  labels). With the same layout the campaign's box stays, memory included, and the designer's
+  component settings apply; with a different layout the designer's box replaces it, which resets the
+  values its memory components learned in play.
 
 ## Report
 

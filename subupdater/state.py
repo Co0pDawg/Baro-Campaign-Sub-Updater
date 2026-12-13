@@ -56,6 +56,23 @@ STATE_ATTRIBUTES = frozenset(
     }
 )
 
+# Component attributes that change during play, as (component tag, attribute).
+# Derived from circuit box components whose box layout matches, paired by
+# `<Component>` order: campaign copy vs designer copy of the same sub, and an
+# earlier campaign save vs the design it started on. Signals written to a
+# component's set_output / set_false_output inputs overwrite these values, and
+# memory and demultiplexer components store what they received.
+STATE_COMPONENT_ATTRIBUTES = frozenset(
+    {
+        ("MemoryComponent", "Value"),  # stored signal (campaign 1, design 0)
+        ("SignalCheckComponent", "Output"),  # chosen output follows the last input signal
+        ("SignalCheckComponent", "FalseOutput"),  # chosen output follows the last input signal
+        ("GreaterComponent", "FalseOutput"),  # chosen output follows the last input signal
+        ("OrComponent", "FalseOutput"),  # chosen output follows the last input signal
+        ("DemultiplexerComponent", "SelectedConnection"),  # selected by signal (4 vs 0)
+    }
+)
+
 # Child elements of items and structures that are campaign state (compared
 # case-insensitively: the game reads child names lower-cased).
 STATE_CHILDREN = frozenset({"upgrade", "itemstats", "previousswapstate"})
@@ -70,3 +87,8 @@ ROOT_STATE_ATTRIBUTES = ("checkval", "lowfuel", "initialsuppliesspawned", "name"
 def is_state_child(tag: str) -> bool:
     """Return True when a child element tag is campaign state."""
     return tag.lower() in STATE_CHILDREN
+
+
+def is_state_attribute(tag: str, name: str) -> bool:
+    """Return True when attribute `name` on an element with `tag` is campaign state."""
+    return name in STATE_ATTRIBUTES or (tag, name) in STATE_COMPONENT_ATTRIBUTES
