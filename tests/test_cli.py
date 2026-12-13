@@ -207,6 +207,11 @@ class TestApply(_TempDirTest):
         with mock.patch.object(savefile, "game_running", return_value=False):
             code, err, save, _ = self._apply()
         self.assertEqual(code, 0, err)
+        # A snapshot of the old design scores as well as the stored base; the stored base wins.
+        mod = self.data_dir / "WorkshopMods" / "Installed" / "1"
+        mod.mkdir(parents=True)
+        (mod / "Test Sub.sub").write_bytes(f.gz_sub(f.sub(*f.design(500))))
+        self.assertEqual(run_cli("snapshot", "--data-dir", str(self.data_dir))[0], 0)
         report = self.dir / "again.txt"
         code, out, err = run_cli(
             "update",
@@ -413,8 +418,17 @@ class TestSnapshotAndAutoBase(_TempDirTest):
         self.assertAlmostEqual(bases.score(m.SubModel.build(newer), camp), 0.8)
         cand = self.dir / "newer.sub"
         cand.write_bytes(f.gz_sub(newer))
-        choice = bases.choose_base(camp.root, [cand])
+        choice = bases.choose_base(camp.root, f.sub(*f.design(0)), [cand])
         self.assertIsNone(choice.root)
+
+    def test_tie_prefers_an_older_design_over_a_copy_of_new(self) -> None:
+        old = self.write_sub("old.sub", f.sub(*f.design(500)))
+        new_root = f.sub(*f.design(0, capacity="200"))  # only a setting changed: equal scores
+        copy_of_new = self.write_sub("copy.sub", new_root)
+        choice = bases.choose_base(campaign(), new_root, [copy_of_new, old])
+        self.assertIn("old.sub", choice.note)
+        stored = bases.choose_base(campaign(), new_root, [copy_of_new, old], stored=copy_of_new)
+        self.assertIn("copy.sub", stored.note)
 
     def test_below_threshold_falls_back_to_two_way(self) -> None:
         other = f.design(500)

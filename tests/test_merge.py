@@ -606,9 +606,11 @@ class TestSwapsAndSoftState(unittest.TestCase):
 
     def test_purchased_swap_kept_every_mode(self) -> None:
         swap = '<PreviousSwapState identifier="smallpump" />'
-        camp = campaign(extra=[pump(300, "bigpump", swap, purchasednewswap="True")])
-        new = f.sub(*f.design(0, extra=[pump(30, "smallpump")]))
-        base = f.sub(*f.design(500, extra=[pump(530, "smallpump")]))
+        big = swap + '<Pump MaxFlow="200" />'
+        camp = campaign(extra=[pump(300, "bigpump", big, purchasednewswap="True")])
+        # The designer changed the old prefab's setting; it must not reach the swapped item.
+        new = f.sub(*f.design(0, extra=[pump(30, "smallpump", '<Pump MaxFlow="100" />')]))
+        base = f.sub(*f.design(500, extra=[pump(530, "smallpump", '<Pump MaxFlow="80" />')]))
         for b in (None, base):
             with self.subTest(three_way=b is not None):
                 result = run(camp, new, b)
@@ -618,6 +620,7 @@ class TestSwapsAndSoftState(unittest.TestCase):
                 )
                 self.assertEqual(pumps[0].get("purchasednewswap"), "True")
                 self.assertIsNotNone(pumps[0].find("PreviousSwapState"))
+                self.assertEqual(pumps[0].find("Pump").get("MaxFlow"), "200")  # type: ignore[union-attr]
 
     def test_soft_state(self) -> None:
         def door(i: int, msg: str, recharge: str) -> str:

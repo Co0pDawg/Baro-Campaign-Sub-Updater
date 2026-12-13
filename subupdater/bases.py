@@ -4,8 +4,10 @@
 `<data dir>/SubUpdater/snapshots/<sha256>.sub` and records it in `index.json`,
 so a player keeps every version of a sub they ever had. Without `--base`, the
 updater scores each candidate against the campaign (see `score`) and uses the
-best one scoring at least BASE_THRESHOLD; on a tie the earlier candidate wins
-(the stored base first, then snapshots oldest first). A candidate identical to
+best one scoring at least BASE_THRESHOLD. On equal scores a snapshot identical to
+the new design loses (attribute-only updates score the old and new design alike),
+and otherwise the earlier candidate wins (the stored base first, then snapshots
+oldest first). A candidate identical to
 the new design is a valid base: the campaign is then already up to date.
 """
 
@@ -189,18 +191,27 @@ class BaseChoice:
     note: str
 
 
-def choose_base(campaign: ET.Element, candidates: Sequence[Path]) -> BaseChoice:
+def choose_base(
+    campaign: ET.Element,
+    new: ET.Element,
+    candidates: Sequence[Path],
+    stored: Path | None = None,
+) -> BaseChoice:
     """Pick the best base among candidate files.
 
     Args:
         campaign: The campaign sub root.
+        new: The new design root.
         candidates: Candidate base files, in priority order.
+        stored: The stored base among them (what the last `--apply` merged), if any;
+            it is never ranked down for being identical to the new design.
 
     Returns:
         The chosen base and a note for the report.
     """
     camp_model = m.SubModel.build(campaign)
-    best: tuple[float, Path, ET.Element] | None = None
+    new_print = design_fingerprint(m.SubModel.build(new))
+    best: tuple[tuple[float, bool], Path, ET.Element] | None = None
     seen: set[str] = set()
     for path in candidates:
         try:
@@ -215,10 +226,13 @@ def choose_base(campaign: ET.Element, candidates: Sequence[Path]) -> BaseChoice:
             root = subxml.parse_sub(data)
         except UsageError:
             continue
-        value = score(camp_model, m.SubModel.build(root))
-        if value >= BASE_THRESHOLD and (best is None or value > best[0]):
-            best = (value, path, root)
+        cand = m.SubModel.build(root)
+        value = score(camp_model, cand)
+        preferred = path == stored or design_fingerprint(cand) != new_print
+        rank = (value, preferred)
+        if value >= BASE_THRESHOLD and (best is None or rank > best[0]):
+            best = (rank, path, root)
     if best is None:
         return BaseChoice(None, "no base found: two-way merge")
-    value, path, root = best
+    (value, _), path, root = best
     return BaseChoice(root, f"{path} (score {value:.4f})")

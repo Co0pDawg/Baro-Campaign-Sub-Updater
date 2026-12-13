@@ -138,6 +138,7 @@ def _pick_entry(entries: Sequence[container.SaveEntry], wanted: str | None) -> c
 def _resolve_base(
     arg: str | None,
     campaign: ET.Element,
+    new: ET.Element,
     stored: Path | None,
     data_dir: Path | None,
 ) -> bases.BaseChoice:
@@ -150,9 +151,11 @@ def _resolve_base(
     if stored is not None and stored.is_file():
         candidates.append(stored)
         print(f"stored base found: {stored}")
+    else:
+        stored = None
     name = campaign.get("name", "")
     candidates += bases.snapshot_candidates(data_dir or bases.default_data_dir(), name)
-    return bases.choose_base(campaign, candidates)
+    return bases.choose_base(campaign, new, candidates, stored)
 
 
 def _run_merge(
@@ -185,7 +188,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
     new_bytes = _read(args.new)
     new = subxml.parse_sub(new_bytes)
     stored = savefile.stored_base_path(save, entry.name)
-    choice = _resolve_base(args.base, campaign, stored, args.data_dir)
+    choice = _resolve_base(args.base, campaign, new, stored, args.data_dir)
     result = _run_merge(campaign, new, choice, args)
     sub_data = gzip.compress(subxml.serialize_sub(result.root), mtime=0)
     new_raw = container.write_save(container.replace_entry(entries, entry.name, sub_data))
@@ -208,7 +211,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
 def _cmd_merge(args: argparse.Namespace) -> int:
     campaign = subxml.load_sub_file(args.campaign)
     new = subxml.load_sub_file(args.new)
-    choice = _resolve_base(args.base, campaign, None, args.data_dir)
+    choice = _resolve_base(args.base, campaign, new, None, args.data_dir)
     result = _run_merge(campaign, new, choice, args)
     data = subxml.serialize_sub(result.root)
     out: Path = args.out

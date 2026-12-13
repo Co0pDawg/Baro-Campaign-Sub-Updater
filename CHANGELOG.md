@@ -13,7 +13,8 @@ First release.
 - Wires are decided after items: a wire with no surviving end is dropped; without a base, a
   campaign wire between items the new design also has is dropped (`--keep-player-wires` keeps it).
 - Soft state (door messages, recharge speeds, planter water, signal and memory values) keeps the
-  campaign's value without a base; tags merge as a set; purchased swaps keep their identifier.
+  campaign's value without a base; tags merge as a set; a purchased swap keeps its identifier and
+  settings (the design's describe another prefab).
 - Circuit boxes are compared by layout: the same layout keeps the campaign's box and memory and
   merges component settings; a different layout replaces the unit. Wiring is rebuilt; cargo that loses its place goes into crates at the
   cargo spawn.

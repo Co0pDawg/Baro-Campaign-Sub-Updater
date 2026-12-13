@@ -100,8 +100,9 @@ Most players have no base: Steam replaces the Workshop copy when the sub updates
 3. **Automatic choice.** Without `--base`, the tool looks at the stored base and at the snapshots of
    the same sub, scores each by how closely it matches your campaign's design (the lower of the share
    of the campaign found in it and the share of it found in the campaign, leaving out attachable
-   items), and uses the best one scoring at least 98%; on a tie the stored base wins, then the oldest
-   snapshot. The report says which base it used, or "no base found: two-way merge". `--base none`
+   items), and uses the best one scoring at least 98%. On equal scores the stored base wins, a
+   snapshot identical to the new design loses to an older one, and otherwise the oldest snapshot
+   wins. The report says which base it used, or "no base found: two-way merge". `--base none`
    forces a two-way merge.
 4. **Already up to date.** When the chosen base is identical to the new design, the merge changes
    nothing and the report says "already up to date with this design". Running an applied update again

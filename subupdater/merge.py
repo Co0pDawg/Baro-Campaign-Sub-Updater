@@ -593,6 +593,11 @@ class _Merger:
         new = self._nel(pair.new_id)
         label = m.key_text(out)
         self._merge_refs(out, pair.base, new, pair.base_to_new, label, pair.base_is_campaign)
+        swapped = any(c.tag.lower() == "previousswapstate" for c in out)
+        if swapped and out.get("identifier") != new.get("identifier"):
+            # A purchased swap: the campaign item is another prefab than the design's,
+            # so new's identifier and settings don't apply to it.
+            return
         self._upgraded = _upgraded_attributes(out)
         self._merge_element(out, pair.base, new, label, "", out, pair.base_is_campaign)
 
@@ -607,12 +612,8 @@ class _Merger:
         lenient: bool,
     ) -> None:
         names = list(out.attrib) + [k for k in new.attrib if k not in out.attrib]
-        # A purchased swap: the campaign item is another prefab than the design's.
-        swapped = out is entity and any(c.tag.lower() == "previousswapstate" for c in out)
         for name in names:
             if is_state_attribute(out.tag, name) or (out is entity and name == "ID"):
-                continue
-            if swapped and name == "identifier":
                 continue
             if lenient and is_soft_state(out.tag, name):
                 continue
