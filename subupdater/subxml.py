@@ -1,6 +1,6 @@
 """Load, save and walk submarine XML, including every attribute that holds entity IDs.
 
-Reference attributes (decompiled game, cited in the project research notes):
+Reference attributes, as the decompiled game's load code reads them:
 
 - `linked` on any entity: comma list (MapEntity.ParseLinks);
 - ItemContainer `contained`: slots split by `,`, stacked items in a slot by `;`;
@@ -20,6 +20,7 @@ from __future__ import annotations
 import gzip
 import re
 import xml.etree.ElementTree as ET
+import zlib
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -43,6 +44,9 @@ def decompress_if_gzip(data: bytes) -> bytes:
 
     Returns:
         The plain XML bytes.
+
+    Raises:
+        OSError, EOFError, zlib.error: The data looks gzipped but is not valid gzip.
     """
     if data.startswith(_GZIP_MAGIC):
         return gzip.decompress(data)
@@ -63,7 +67,7 @@ def parse_sub(data: bytes) -> ET.Element:
     """
     try:
         root = ET.fromstring(decompress_if_gzip(data))
-    except (ET.ParseError, OSError, EOFError) as err:
+    except (ET.ParseError, OSError, EOFError, zlib.error) as err:
         raise UsageError(f"not a submarine file: {err}") from err
     if root.tag != "Submarine":
         raise UsageError(f"not a submarine file: root is <{root.tag}>")

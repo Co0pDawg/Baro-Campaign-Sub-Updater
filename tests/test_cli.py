@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import io
+import json
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,13 @@ def rewired(o: int) -> ET.Element:
     pins["power_in"].remove(link)
     pins["power_out"].append(link)
     return root
+
+
+def write_meta(stored: Path, applied_to: ET.Element) -> None:
+    """Write a stored base's `<entry>.json` naming the campaign it was applied to."""
+    digest = bases.keys_hash(m.SubModel.build(applied_to))
+    meta = json.dumps({"campaign_keys_sha256": digest})
+    savefile.stored_meta_path(stored).write_text(meta, encoding="utf-8")
 
 
 def run_cli(*args: str) -> tuple[int, str, str]:
@@ -246,7 +254,7 @@ class TestApply(_TempDirTest):
                 str(save),
             )
         self.assertEqual(code, 2)
-        self.assertIn("--out is the save itself", err)
+        self.assertIn(f"--out {save} is the same file as the save", err)
         self.assertEqual(save.read_bytes(), original)
         self.assertEqual(list(self.dir.glob("Run.before-sub-update-*.save")), [])
         self.assertFalse((self.dir / "Run.subupdater").exists())
@@ -363,7 +371,7 @@ class TestGameRunning(unittest.TestCase):
                 self.assertIsNone(savefile.game_running())
 
     def test_nonzero_exit_is_unknown(self) -> None:
-        done = subprocess.CompletedProcess(["x"], 2, stdout="", stderr="error")
+        done = subprocess.CompletedProcess(["x"], 2, stdout=b"", stderr=b"error")
         with mock.patch.object(subprocess, "run", return_value=done):
             self.assertIsNone(savefile.game_running())
 
@@ -561,6 +569,7 @@ class TestSnapshotAndAutoBase(_TempDirTest):
         stored = self.dir / "Run.subupdater" / "Test Sub.sub"
         stored.parent.mkdir()
         stored.write_bytes(f.gz_sub(f.sub(*other)))
+        write_meta(stored, campaign())  # applied to this campaign: only the score fails
         code, out, err = self._update()
         self.assertEqual(code, 0, err)
         self.assertIn(f"skipped stored base {stored}: score 0.7500 is under 0.98", out)
@@ -665,6 +674,7 @@ class TestSnapshotAndAutoBase(_TempDirTest):
         none = bases.choose_base(campaign(), new_root, [old], lambda: changes(0))
         self.assertIn("old.sub", none.note)
         self.assertEqual(calls, [3, 0])
+        write_meta(copy_of_new, campaign())
         trusted = bases.choose_base(
             campaign(), new_root, [old], lambda: changes(5), stored=copy_of_new
         )
@@ -674,7 +684,7 @@ class TestSnapshotAndAutoBase(_TempDirTest):
 
     def test_below_threshold_falls_back_to_two_way(self) -> None:
         other = f.design(500)
-        other[0] = f.hull(501, "0,100,300,100")  # a different hull: 1 of 7 keys missing
+        other[0] = f.hull(501, "0,100,300,100")  # a different hull: 1 of 4 score keys differs
         self._install("111", f.sub(*other), "1.0")
         run_cli("snapshot", "--data-dir", str(self.data_dir))
         camp = self.write_sub("camp.sub", campaign())

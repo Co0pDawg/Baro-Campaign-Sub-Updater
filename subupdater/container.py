@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import gzip
 import struct
+import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -56,13 +57,17 @@ def read_save(raw: bytes) -> list[SaveEntry]:
         The entries in file order, each with its header kept verbatim.
 
     Raises:
-        UsageError: The bytes are not a save container, or an entry name is unsafe.
+        UsageError: The bytes are not a save container, it is empty, two
+            entries share a name, or an entry name is unsafe.
     """
     try:
         stream = gzip.decompress(raw)
-    except (OSError, EOFError) as err:
+    except (OSError, EOFError, zlib.error) as err:
         raise UsageError(f"not a Barotrauma save (gzip): {err}") from err
+    if not stream:
+        raise UsageError("save is empty")
     entries: list[SaveEntry] = []
+    names: set[str] = set()
     pos = 0
     while pos < len(stream):
         start = pos
@@ -72,7 +77,14 @@ def read_save(raw: bytes) -> list[SaveEntry]:
         pos += 4
         if chars <= 0 or chars > _MAX_NAME_CHARS or pos + 2 * chars + 4 > len(stream):
             raise UsageError("not a Barotrauma save: bad entry name length")
-        name = check_entry_name(stream[pos : pos + 2 * chars].decode("utf-16-le"))
+        try:
+            decoded = stream[pos : pos + 2 * chars].decode("utf-16-le")
+        except UnicodeDecodeError as err:
+            raise UsageError("not a Barotrauma save: bad entry name") from err
+        name = check_entry_name(decoded)
+        if name in names:
+            raise UsageError(f"not a Barotrauma save: entry {name!r} appears twice")
+        names.add(name)
         pos += 2 * chars
         header = stream[start:pos]
         (length,) = _INT32.unpack_from(stream, pos)
@@ -99,20 +111,6 @@ def write_save(entries: Sequence[SaveEntry]) -> bytes:
         parts.append(_INT32.pack(len(entry.data)))
         parts.append(entry.data)
     return gzip.compress(b"".join(parts), mtime=0)
-
-
-def make_entry(name: str, data: bytes) -> SaveEntry:
-    """Build a new entry with a freshly encoded header.
-
-    Args:
-        name: The entry's file name.
-        data: The entry's bytes.
-
-    Returns:
-        The entry.
-    """
-    header = _INT32.pack(len(name)) + name.encode("utf-16-le")
-    return SaveEntry(name=name, header=header, data=data)
 
 
 def replace_entry(entries: Sequence[SaveEntry], name: str, data: bytes) -> list[SaveEntry]:

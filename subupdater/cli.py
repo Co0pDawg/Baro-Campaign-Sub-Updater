@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import gzip
 import io
+import os
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -12,6 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from subupdater import __version__, bases, container, savefile, subxml
+from subupdater import model as m
 from subupdater.errors import MergeError, SubUpdaterError, UsageError
 from subupdater.merge import MergeOptions, MergeResult, merge
 
@@ -58,17 +61,27 @@ def build_parser() -> argparse.ArgumentParser:
     _add_merge_switches(p_merge)
 
     p_snap = sub.add_parser("snapshot", help="cache every installed mod sub as a future base")
-    p_snap.add_argument("--game-dir", type=Path, help="game install folder (for LocalMods)")
+    p_snap.add_argument(
+        "--game-dir",
+        type=Path,
+        help="game install folder (adds LocalMods and the vanilla subs in Content/Submarines)",
+    )
     p_snap.add_argument("--data-dir", type=Path, help="game data folder")
     return parser
 
 
 def _add_merge_switches(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--drop-unmatched", action="store_true")
+    parser.add_argument(
+        "--drop-unmatched",
+        action="store_true",
+        help="drop every campaign design item and wire the new design lacks, in both modes "
+        "(even ones the base shows you added); their cargo goes to crates",
+    )
     parser.add_argument(
         "--keep-player-wires",
         action="store_true",
-        help="two-way: keep campaign wires missing from the new design whose ends survive",
+        help="two-way: keep campaign wires missing from the new design with at least one "
+        "surviving end",
     )
     parser.add_argument(
         "--force", action="store_true", help="merge even when the new sub looks like another sub"
@@ -110,11 +123,20 @@ def _counts(root: ET.Element) -> str:
 
 def _cmd_list(args: argparse.Namespace) -> int:
     entries = container.read_save(_read(args.save))
+    failed = 0
     for entry in entries:
         print(f"{entry.name}  {len(entry.data)} bytes")
         if entry.is_sub:
-            root = subxml.parse_sub(entry.data)
+            try:
+                root = subxml.parse_sub(entry.data)
+            except UsageError as err:
+                failed += 1
+                print(f"    sub: unreadable ({err})")
+                continue
             print(f"    sub {root.get('name', '')!r}: {_counts(root)}")
+    if failed:
+        print(f"error: {failed} sub entry(s) could not be read", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -138,6 +160,30 @@ def _pick_entry(entries: Sequence[container.SaveEntry], wanted: str | None) -> c
         if wanted in (entry.name, f"{entry.name[:-4]}"):
             return entry
     raise UsageError(f"no sub entry named {wanted!r}")
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        if os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass  # one of them does not exist yet: compare the paths
+    return os.path.normcase(a.resolve()) == os.path.normcase(b.resolve())
+
+
+def _check_paths(inputs: dict[str, Path | None], outputs: dict[str, Path | None]) -> None:
+    """Refuse an output path that is an input or another output (before anything is read)."""
+    given_in = [(label, path) for label, path in inputs.items() if path is not None]
+    given_out = [(label, path) for label, path in outputs.items() if path is not None]
+    for n, (label, path) in enumerate(given_out):
+        for other, other_path in given_in + given_out[:n]:
+            if _same_file(path, other_path):
+                raise UsageError(f"{label} {path} is the same file as {other}; pick another path")
+
+
+def _base_path(args: argparse.Namespace) -> Path | None:
+    arg: str | None = args.base
+    return None if arg is None or arg.lower() == "none" else Path(arg)
 
 
 def _resolve_base(
@@ -165,14 +211,15 @@ def _resolve_base(
     else:
         stored = None
     name = campaign.get("name", "")
-    candidates = bases.snapshot_candidates(args.data_dir or bases.default_data_dir(), name)
-    return bases.choose_base(campaign, new, candidates, two_way_changes, stored)
+    data_dir = args.data_dir or bases.default_data_dir()
+    candidates, index_notes = bases.snapshot_candidates(data_dir, name)
+    choice = bases.choose_base(campaign, new, candidates, two_way_changes, stored)
+    return dataclasses.replace(choice, notes=(*index_notes, *choice.notes))
 
 
-def _options(args: argparse.Namespace, base_note: str = "") -> MergeOptions:
+def _options(args: argparse.Namespace) -> MergeOptions:
     return MergeOptions(
         drop_unmatched=args.drop_unmatched,
-        base_note=base_note,
         keep_player_wires=args.keep_player_wires,
         force=args.force,
     )
@@ -181,7 +228,8 @@ def _options(args: argparse.Namespace, base_note: str = "") -> MergeOptions:
 def _run_merge(
     campaign: ET.Element, new: ET.Element, choice: bases.BaseChoice, args: argparse.Namespace
 ) -> MergeResult:
-    result = merge(campaign, new, choice.root, _options(args, choice.note))
+    result = merge(campaign, new, choice.root, _options(args))
+    result.report.base_note = choice.note
     result.report.base_notes.extend(choice.notes)
     result.report.up_to_date = choice.up_to_date
     result.report.auto_base = choice.automatic
@@ -196,10 +244,29 @@ def _emit_report(result: MergeResult, path: Path | None) -> None:
         path.write_text(text, encoding="utf-8")
 
 
+def _write_out(out: Path, data: bytes, applied_backup: Path | None) -> None:
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(data)
+    except OSError as err:
+        if applied_backup is not None:
+            raise MergeError(
+                f"the save was updated (backup: {applied_backup}) but {out} could not be "
+                f"written: {err}"
+            ) from err
+        raise MergeError(f"could not write {out}: {err}") from err
+    print(f"wrote {out}")
+
+
 def _cmd_update(args: argparse.Namespace) -> int:
     save: Path = args.save
-    if args.apply and args.out is not None and args.out.resolve() == save.resolve():
-        raise UsageError("--out is the save itself; --apply already replaces it (drop --out)")
+    out: Path | None = args.out
+    if out is None and not args.apply:
+        out = save.with_name(f"{save.stem}.updated.save")
+    _check_paths(
+        {"the save": save, "--new": args.new, "--base": _base_path(args)},
+        {"--out": out, "--report": args.report},
+    )
     raw = _read(save)
     original_hash = savefile.sha256_of(raw)
     entries = container.read_save(raw)
@@ -214,21 +281,23 @@ def _cmd_update(args: argparse.Namespace) -> int:
     new_raw = container.write_save(container.replace_entry(entries, entry.name, sub_data))
     container.assert_others_identical(entries, new_raw, entry.name)
     _emit_report(result, args.report)
+    backup: Path | None = None
     if args.apply:
-        backup = savefile.apply(save, original_hash, new_raw, args.assume_closed)
-        base_file = savefile.store_base(save, entry.name, new_bytes)
+        keys = bases.keys_hash(m.SubModel.build(result.root))
+        stored_base = savefile.StoredBase(entry.name, new_bytes, keys)
+        backup = savefile.apply(save, original_hash, new_raw, args.assume_closed, stored_base)
+        base_file = savefile.stored_base_path(save, entry.name)
         print(f"updated {save} (backup: {backup}); stored the new design as base: {base_file}")
-    if not args.apply or args.out is not None:
-        out = args.out or save.with_name(f"{save.stem}.updated.save")
-        if out.resolve() == save.resolve():
-            raise UsageError("--out is the original save; use --apply to replace it")
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(new_raw)
-        print(f"wrote {out}")
+    if out is not None:
+        _write_out(out, new_raw, backup)
     return 0
 
 
 def _cmd_merge(args: argparse.Namespace) -> int:
+    _check_paths(
+        {"--campaign": args.campaign, "--new": args.new, "--base": _base_path(args)},
+        {"--out": args.out, "--report": args.report},
+    )
     campaign = subxml.load_sub_file(args.campaign)
     new = subxml.load_sub_file(args.new)
     choice = _resolve_base(args, campaign, new, None)
@@ -238,9 +307,7 @@ def _cmd_merge(args: argparse.Namespace) -> int:
     if out.suffix.lower() == ".sub":
         data = gzip.compress(data, mtime=0)
     _emit_report(result, args.report)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(data)
-    print(f"wrote {out}")
+    _write_out(out, data, None)
     return 0
 
 
@@ -251,6 +318,8 @@ def _cmd_snapshot(args: argparse.Namespace) -> int:
         f"found {result.found} sub file(s); {result.added} new snapshot(s) in "
         f"{bases.snapshot_dir(data_dir)}"
     )
+    for line in result.notes:
+        print(line)
     for line in result.skipped:
         print(f"skipped {line}")
     return 0

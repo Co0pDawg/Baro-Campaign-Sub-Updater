@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import hashlib
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from subupdater.container import check_entry_name
@@ -35,24 +38,44 @@ def game_running() -> bool | None:
         else ["pgrep", "-x", "Barotrauma"]
     )
     try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, timeout=_TIMEOUT_SECONDS, check=False
-        )
+        result = subprocess.run(command, capture_output=True, timeout=_TIMEOUT_SECONDS, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     if windows:
         if result.returncode != 0:
             return None
-        return "barotrauma.exe" in result.stdout.lower()
+        # tasklist prints in the console's code page (not UTF-8 on non-English Windows).
+        stdout = result.stdout
+        text = stdout.decode(errors="replace") if isinstance(stdout, bytes) else str(stdout)
+        return "barotrauma.exe" in text.lower()
     if result.returncode in (0, 1):  # pgrep: 0 found, 1 none found
         return result.returncode == 0
     return None
+
+
+@dataclass(frozen=True)
+class StoredBase:
+    """The design to store as a save entry's next base after `--apply`.
+
+    `campaign_keys_sha256` identifies the campaign the design was applied to
+    (`bases.keys_hash` of the merged sub), so a restored or replaced save does
+    not trust it.
+    """
+
+    entry_name: str
+    data: bytes
+    campaign_keys_sha256: str
 
 
 def backup_path(save: Path, now: datetime.datetime | None = None) -> Path:
     """Return the backup path for a save: `<stem>.before-sub-update-<time>.save`."""
     stamp = (now or datetime.datetime.now()).strftime("%Y-%m-%d_%H%M%S")
     return save.with_name(f"{save.stem}.before-sub-update-{stamp}.save")
+
+
+def lock_path(save: Path) -> Path:
+    """Return the lock file held while `--apply` replaces a save."""
+    return save.with_name(f"{save.stem}.subupdater.lock")
 
 
 def stored_base_path(save: Path, entry_name: str) -> Path:
@@ -64,33 +87,68 @@ def stored_base_path(save: Path, entry_name: str) -> Path:
     return save.parent / f"{save.stem}.subupdater" / check_entry_name(entry_name)
 
 
+def stored_meta_path(stored: Path) -> Path:
+    """Return the `<entry>.json` written beside a stored base."""
+    return stored.with_name(f"{stored.name}.json")
+
+
 def backup(save: Path) -> Path:
-    """Copy the save to its timestamped backup path and return that path."""
-    target = backup_path(save)
-    shutil.copy2(save, target)
-    return target
+    """Copy the save to a new backup file and return its path.
+
+    The backup is created exclusively: when the timestamped name is taken,
+    `-2`, `-3`, ... is added, so an existing backup is never overwritten.
+    """
+    first = backup_path(save)
+    n = 1
+    while True:
+        target = first if n == 1 else first.with_name(f"{first.stem}-{n}{first.suffix}")
+        n += 1
+        with open(save, "rb") as src:
+            try:
+                out = open(target, "xb")
+            except FileExistsError:
+                continue
+            with out:
+                try:
+                    shutil.copyfileobj(src, out)
+                except BaseException:
+                    out.close()
+                    target.unlink()
+                    raise
+        return target
 
 
-def apply(save: Path, original_hash: str, new_bytes: bytes, assume_closed: bool = False) -> Path:
-    """Replace a save with new bytes, safely.
+def apply(
+    save: Path,
+    original_hash: str,
+    new_bytes: bytes,
+    assume_closed: bool = False,
+    base: StoredBase | None = None,
+) -> Path:
+    """Replace a save with new bytes, safely, and store the next base.
 
-    Refuses while the game runs, backs the save up, re-checks that the save is
-    unchanged since it was read, writes a temp file beside it, moves it into
-    place and confirms the written hash.
+    Refuses while the game runs, takes the save's lock file, backs the save up,
+    re-checks that the save is unchanged since it was read, writes the base to
+    temp files in the base folder, writes a temp file beside the save and moves
+    it into place, confirms the written hash, then moves the base files into
+    place. The lock is removed at the end in every case.
 
     Args:
         save: The save file.
         original_hash: The sha256 of the save when it was read.
         new_bytes: The new save bytes.
         assume_closed: Go ahead when it cannot be told whether the game runs.
+        base: The design to store as the next base, or None.
 
     Returns:
         The backup's path.
 
     Raises:
-        MergeError: The game is running (or may be), the save changed, the
-            backup or the write failed (an OSError, such as the game holding
-            the file), or the write could not be confirmed.
+        MergeError: The game is running (or may be), the lock is taken, the
+            save changed, the backup or a write failed (an OSError, such as the
+            game holding the file), or the write could not be confirmed. Once the
+            save is replaced, a failure to store the base says the save was
+            updated.
     """
     running = game_running()
     if running:
@@ -100,43 +158,98 @@ def apply(save: Path, original_hash: str, new_bytes: bytes, assume_closed: bool 
             "could not tell whether Barotrauma is running; close the game and pass "
             "--assume-closed to apply"
         )
+    lock = lock_path(save)
+    try:
+        os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError as err:
+        raise MergeError(
+            f"another update is running on this save (or a stale lock: delete {lock})"
+        ) from err
+    except OSError as err:
+        raise MergeError(f"could not create the lock file {lock}: {err}; nothing written") from err
+    try:
+        return _apply_locked(save, original_hash, new_bytes, base)
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def _apply_locked(
+    save: Path, original_hash: str, new_bytes: bytes, base: StoredBase | None
+) -> Path:
     try:
         saved = backup(save)
     except OSError as err:
         raise MergeError(f"could not back up {save}: {err}; nothing written") from err
+    staged: list[tuple[Path, Path]] = []  # (temp file, target)
+    made_dir: Path | None = None
     try:
-        if sha256_of(save.read_bytes()) != original_hash:
-            raise MergeError("the save changed since it was read; nothing written")
-        _replace(save, new_bytes)
-        written = save.read_bytes()
-    except OSError as err:
-        raise MergeError(
-            f"could not write {save}: {err}. Close the game (or whatever holds the file) and "
-            f"try again; if the save is damaged, restore it from the backup {saved}"
-        ) from err
-    if sha256_of(written) != sha256_of(new_bytes):
-        raise MergeError(f"the written save does not match; restore it from {saved}")
-    return saved
+        try:
+            if sha256_of(save.read_bytes()) != original_hash:
+                raise MergeError("the save changed since it was read; nothing written")
+        except OSError as err:
+            raise MergeError(f"could not re-read {save}: {err}; nothing written") from err
+        if base is not None:
+            target = stored_base_path(save, base.entry_name)
+            if not target.parent.is_dir():
+                made_dir = target.parent
+            meta = json.dumps({"campaign_keys_sha256": base.campaign_keys_sha256}).encode()
+            meta_target = stored_meta_path(target)
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                staged.append((_temp_with(target, base.data), target))
+                staged.append((_temp_with(meta_target, meta), meta_target))
+            except OSError as err:
+                raise MergeError(
+                    f"could not write the base to {target.parent}: {err}; nothing written"
+                ) from err
+        try:
+            write_atomic(save, new_bytes)
+            written = save.read_bytes()
+        except OSError as err:
+            raise MergeError(
+                f"could not write {save}: {err}. Close the game (or whatever holds the file) "
+                f"and try again; if the save is damaged, restore it from the backup {saved}"
+            ) from err
+        if sha256_of(written) != sha256_of(new_bytes):
+            raise MergeError(f"the written save does not match; restore it from {saved}")
+        try:
+            for tmp, target in staged:
+                os.replace(tmp, target)
+        except OSError as err:
+            raise MergeError(
+                f"the save was updated (backup: {saved}) but the base could not be stored: {err}"
+            ) from err
+        return saved
+    finally:
+        for tmp, _ in staged:
+            tmp.unlink(missing_ok=True)
+        if made_dir is not None:
+            with contextlib.suppress(OSError):  # best effort: leave no empty base folder behind
+                made_dir.rmdir()
 
 
-def _replace(save: Path, new_bytes: bytes) -> None:
-    """Write new bytes to a temp file beside the save and move it into place."""
-    fd, tmp_name = tempfile.mkstemp(dir=save.parent, prefix=f".{save.stem}.", suffix=".tmp")
+def _temp_with(target: Path, data: bytes) -> Path:
+    """Write data to a new temp file beside `target` and return its path."""
+    fd, name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+    return Path(name)
+
+
+def write_atomic(path: Path, data: bytes) -> None:
+    """Write data to a temp file beside `path` and move it into place."""
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as handle:
-            handle.write(new_bytes)
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, save)
+        os.replace(tmp, path)
     finally:
         if tmp.exists():
             tmp.unlink()
-
-
-def store_base(save: Path, entry_name: str, new_sub_bytes: bytes) -> Path:
-    """Store the new design as the next base for this save entry."""
-    target = stored_base_path(save, entry_name)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(new_sub_bytes)
-    return target

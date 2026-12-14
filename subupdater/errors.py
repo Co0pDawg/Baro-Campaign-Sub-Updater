@@ -8,7 +8,11 @@ class SubUpdaterError(Exception):
 
 
 class MergeError(SubUpdaterError):
-    """The merge or its validation failed; nothing is written (exit 1)."""
+    """The merge, its validation or `--apply` failed (exit 1).
+
+    Raised before anything is written, except where the message says the save
+    was already updated (storing the base or writing `--out` after `--apply`).
+    """
 
     exit_code = 1
 
