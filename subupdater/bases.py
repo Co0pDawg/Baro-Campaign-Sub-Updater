@@ -299,9 +299,10 @@ def _score_keys(model: m.SubModel) -> Counter[m.Key]:
     The original is the first `<PreviousSwapState>` (decompiled Barotrauma.Item:
     `TransferSwapStates` copies the item's recorded states, in order, before
     adding its own prefab's; `Load` reads them back in document order and `Save`
-    writes them in that order, so the earliest swap's state stays first). An item
-    swapped back to its original has that state removed (`RestorePreviousSwapState`),
-    so it is keyed by a later prefab. A swap between prefabs of different sizes or
+    writes them in that order, so the earliest swap's state stays first). Swapping
+    back to a prefab removes that prefab's state (`RestorePreviousSwapState`), so an
+    item whose swaps went back through its original (A->B->A, or A->B->C->A->B) is
+    keyed by a later prefab. A swap between prefabs of different sizes or
     swap origins also moves the item's rect (`Item.Load` with `pendingswap`). Either
     way its key then differs, which only makes the stored base or a snapshot look
     less like the campaign (a skipped stored base, never a wrong one).
