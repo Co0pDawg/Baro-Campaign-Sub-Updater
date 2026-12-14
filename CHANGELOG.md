@@ -50,10 +50,12 @@ First release.
   part of the design fingerprint. Two-way merges no longer keep a campaign-only item only because a
   waypoint or wall links to it. A kept circuit box whose component count differs from the new one is
   a report warning. Leftover crates go to the new design's cargo spawn.
-- `--apply` never writes `--out` over a backup: a backup-named `--out` (or one hard-linked to a
-  backup) is refused before anything is read, and an `--out` that turns out to be the new backup
-  stops the update before the save is replaced. An output under a file, or that can't be written,
-  is a usage error naming the path.
+- `update` never writes `--out` or `--report` over the save's own files: a backup-named path (or
+  one hard-linked to a backup), anything in `<stem>.subupdater/` and the lock file are refused
+  before anything is read, with or without `--apply`, and an `--out` that turns out to be the new
+  backup stops the update before the save is replaced. With `--apply`, `--out`'s folder is created
+  before the save is replaced. An output under a file, or that can't be written, is a usage error
+  naming the path.
 - A purchased swap that changed the item's size is matched with the nearest design item of its
   original identifier (unambiguous, within 600 units) instead of being removed and re-imported.
 - The design fingerprint covers links between design entities, so a save restored after a

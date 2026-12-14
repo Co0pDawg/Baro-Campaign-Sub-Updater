@@ -6,6 +6,7 @@ import argparse
 import dataclasses
 import gzip
 import io
+import os
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -164,14 +165,15 @@ def _pick_entry(entries: Sequence[container.SaveEntry], wanted: str | None) -> c
 def _check_paths(
     inputs: dict[str, Path | None],
     outputs: dict[str, Path | None],
-    backups_of: Path | None = None,
+    save: Path | None = None,
 ) -> None:
     """Refuse unusable output paths, before anything is read.
 
     An output may not be an input or another output, nor sit under a file
-    instead of a folder. With `backups_of` (the save, under `--apply`),
-    `--out` may not be one of its backups: named like one beside it, or the
-    same file as an existing one.
+    instead of a folder. With `save` (`update`), an output may not be one of
+    the save's backups (named like one beside it, or the same file as an
+    existing one), anything in its base folder `<stem>.subupdater/`, or its
+    lock file.
     """
     given_in = [(label, path) for label, path in inputs.items() if path is not None]
     given_out = [(label, path) for label, path in outputs.items() if path is not None]
@@ -180,11 +182,19 @@ def _check_paths(
             if savefile.same_file(path, other_path):
                 raise UsageError(f"{label} {path} is the same file as {other}; pick another path")
         _check_folder(label, path)
-        if label == "--out" and backups_of is not None and _is_backup(path, backups_of):
+        if save is None:
+            continue
+        if _is_backup(path, save):
             raise UsageError(
-                f"{label} {path} is a backup of the save, which --apply must keep; "
-                "pick another path"
+                f"{label} {path} is a backup of the save, which must be kept; pick another path"
             )
+        folder = savefile.base_folder(save)
+        if _is_inside(path, folder):
+            raise UsageError(
+                f"{label} {path} is in the save's base folder {folder}; pick another path"
+            )
+        if savefile.same_file(path, savefile.lock_path(save)):
+            raise UsageError(f"{label} {path} is the save's lock file; pick another path")
 
 
 def _check_folder(label: str, path: Path) -> None:
@@ -207,6 +217,21 @@ def _is_backup(path: Path, save: Path) -> bool:
     except OSError:
         return False
     return any(savefile.same_file(path, old) for old in olds)
+
+
+def _is_inside(path: Path, folder: Path) -> bool:
+    """Return True when `path` is `folder`, is under it, or is the same file as a file in it."""
+    inner = os.path.normcase(path.resolve())
+    outer = os.path.normcase(folder.resolve())
+    if inner == outer or inner.startswith(outer.rstrip(os.sep) + os.sep):
+        return True
+    if not path.is_file():
+        return False
+    try:
+        held = list(folder.iterdir())
+    except OSError:
+        return False
+    return any(savefile.same_file(path, old) for old in held)
 
 
 def _base_path(args: argparse.Namespace) -> Path | None:
@@ -297,7 +322,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
     _check_paths(
         {"the save": save, "--new": args.new, "--base": _base_path(args)},
         {"--out": out, "--report": args.report},
-        save if args.apply else None,
+        save,
     )
     raw = _read(save)
     original_hash = savefile.sha256_of(raw)
@@ -315,6 +340,11 @@ def _cmd_update(args: argparse.Namespace) -> int:
     _emit_report(result, args.report)
     backup: Path | None = None
     if args.apply:
+        if out is not None:
+            try:
+                out.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as err:
+                raise UsageError(f"cannot write --out {out}: {err}") from err
         merged = m.SubModel.build(result.root)
         keys = bases.keys_hash(merged)
         before = bases.fingerprint_hash(m.SubModel.build(campaign))

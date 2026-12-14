@@ -91,9 +91,11 @@ File names use the save's name without `.save` (its stem). For `My Campaign.save
   could not be, the error says the save was updated and names the backup.
 - `--out` and `--report` can't name the save, `--new`, `--base` or each other, or sit under a file
   instead of a folder (checked before anything is read); an output that can't be written is a usage
-  error (exit 2). With `--apply`, `--out` can't be a backup of the save either (named
-  `<stem>.before-sub-update-*.save` beside it, or the same file as one), and if it turns out to be
-  the backup just made, the tool stops before the save is touched.
+  error (exit 2). For `update` they also can't be a backup of the save (named
+  `<stem>.before-sub-update-*.save` beside it, or the same file as one), anything in its base folder
+  `<stem>.subupdater/`, or its lock file `<stem>.subupdater.lock`, with or without `--apply`. With
+  `--apply`, `--out`'s folder is created before the save is replaced, and if `--out` turns out to
+  be the backup just made, the tool stops before the save is touched.
 - `--report <file>` also writes the report to a file (before `--apply` replaces the save).
 - `--drop-unmatched` removes every campaign item and wire the new design doesn't have, in both
   modes: attachable items, items something still points at, wires to items you placed, and, with a
@@ -203,8 +205,9 @@ Read it before `--apply`.
 `0` success; `1` the merge or its validation failed, `--apply` refused (the game is running, the
 save changed, the lock is taken) or failed (the message says whether the save was updated, and
 names the backup), or `list` found an unreadable sub; `2` bad usage, an input that isn't a save
-or a sub, or an output path that can't be used (including an `--out` that is the backup `--apply`
-just made, which stops before the save is touched).
+or a sub, or an output path that can't be used (a backup, base file or lock file of the save, a
+folder that can't be created, or an `--out` that is the backup `--apply` just made; each stops
+before the save is touched).
 
 ## Development
 

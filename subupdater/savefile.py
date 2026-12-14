@@ -143,13 +143,18 @@ def lock_path(save: Path) -> Path:
     return save.with_name(f"{save.stem}.subupdater.lock")
 
 
+def base_folder(save: Path) -> Path:
+    """Return the folder holding a save's stored bases: `<stem>.subupdater`."""
+    return save.parent / f"{save.stem}.subupdater"
+
+
 def stored_base_path(save: Path, entry_name: str) -> Path:
     """Return where the next base for a save entry is stored.
 
     Raises:
         UsageError: The entry name could escape the folder.
     """
-    return save.parent / f"{save.stem}.subupdater" / check_entry_name(entry_name)
+    return base_folder(save) / check_entry_name(entry_name)
 
 
 def stored_meta_path(stored: Path) -> Path:

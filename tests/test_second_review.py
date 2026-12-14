@@ -7,9 +7,10 @@ import os
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
-from subupdater import bases, match, savefile, subxml, validate
+from subupdater import bases, match, savefile, subxml, units, validate
 from subupdater import model as m
 from subupdater.errors import MergeError
 from tests import fixtures as f
@@ -44,7 +45,7 @@ class _SaveTest(_TempDirTest):
 
 
 class TestOutNeverOverwritesABackup(_SaveTest):
-    """Item 1: with --apply, --out is never a backup of the save."""
+    """Item 1 (A9.1): --out and --report are never a backup, base file or lock of the save."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -54,17 +55,114 @@ class TestOutNeverOverwritesABackup(_SaveTest):
         out = self.dir / "Run.before-sub-update-2099-01-01_000000.save"
         code, stdout, err = self.update("--base", "none", "--apply", "--out", str(out))
         self.assertEqual(code, 2, err)
-        self.assertIn("is a backup of the save, which --apply must keep", err)
+        self.assertIn("is a backup of the save, which must be kept", err)
         self.assertEqual(stdout, "")  # refused before anything was read
         self.assertEqual(self.save.read_bytes(), self.original)
         self.assertEqual(self.backups(), [])
         self.assertFalse(out.exists())
 
-    def test_backup_named_out_without_apply_is_allowed(self) -> None:
-        out = self.dir / "Run.before-sub-update-2099-01-01_000000.save"
-        code, _, err = self.update("--base", "none", "--out", str(out))
+    def assert_refused(self, args: list[str], message: str) -> None:
+        backups = self.backups()
+        code, stdout, err = self.update("--base", "none", *args)
+        self.assertEqual(code, 2, err)
+        self.assertIn(message, err)
+        self.assertEqual(stdout, "")  # refused before anything was read
+        self.assertEqual(self.save.read_bytes(), self.original)
+        self.assertEqual(self.backups(), backups)
+        self.assertFalse(savefile.lock_path(self.save).exists())
+
+    def test_backup_named_outputs_are_refused_with_or_without_apply(self) -> None:
+        fresh = self.dir / "Run.before-sub-update-2099-01-01_000000.save"
+        older = self.dir / "Run.before-sub-update-2026-01-01_000000.save"
+        older.write_bytes(b"older backup")
+        for target in (fresh, older):
+            for label in ("--out", "--report"):
+                for apply in ([], ["--apply"]):
+                    with self.subTest(target=target.name, label=label, apply=apply):
+                        self.assert_refused(
+                            [*apply, label, str(target)],
+                            f"{label} {target} is a backup of the save, which must be kept",
+                        )
+        self.assertFalse(fresh.exists())
+        self.assertEqual(older.read_bytes(), b"older backup")
+
+    def test_base_folder_and_lock_outputs_are_refused(self) -> None:
+        folder = savefile.base_folder(self.save)
+        stored = savefile.stored_base_path(self.save, "Test Sub.sub")
+        targets = {
+            "stored base": (stored, "is in the save's base folder"),
+            "base meta": (savefile.stored_meta_path(stored), "is in the save's base folder"),
+            "base folder": (folder, "is in the save's base folder"),
+            "deeper": (folder / "x" / "y.txt", "is in the save's base folder"),
+            "lock": (savefile.lock_path(self.save), "is the save's lock file"),
+        }
+        if os.path.normcase("A") == "a":  # a case-insensitive file system
+            upper = self.dir / "RUN.SUBUPDATER" / "Test Sub.sub"
+            targets["upper-case base folder"] = (upper, "is in the save's base folder")
+        for name, (target, message) in targets.items():
+            for label in ("--out", "--report"):
+                for apply in ([], ["--apply"]):
+                    with self.subTest(name, label=label, apply=apply):
+                        self.assert_refused(
+                            [*apply, label, str(target)], f"{label} {target} {message}"
+                        )
+                        self.assertFalse(target.exists())
+        self.assertFalse(folder.exists())
+
+    def test_base_folder_alias_is_refused(self) -> None:
+        stored = savefile.stored_base_path(self.save, "Test Sub.sub")
+        stored.parent.mkdir()
+        stored.write_bytes(b"stored base")
+        aliases = [self.dir / "linked.save"]
+        try:
+            os.link(stored, aliases[0])
+        except OSError:
+            aliases.clear()  # no hard links here
+        if os.path.normcase("A") == "a":  # a case-insensitive file system
+            aliases.append(self.dir / "RUN.SUBUPDATER" / "Test Sub.sub")
+        if not aliases:
+            self.skipTest("neither hard links nor case-insensitive paths here")
+        for alias in aliases:
+            with self.subTest(alias=alias.name):
+                self.assert_refused(
+                    ["--out", str(alias)], f"--out {alias} is in the save's base folder"
+                )
+        self.assertEqual(stored.read_bytes(), b"stored base")
+
+    def test_similar_names_elsewhere_are_allowed(self) -> None:
+        notes = self.dir / "Run.before-sub-update-notes.txt"  # not a .save
+        nested = self.dir / "keep" / "Run.before-sub-update-2099-01-01_000000.save"  # not beside
+        code, _, err = self.update("--base", "none", "--report", str(notes), "--out", str(nested))
         self.assertEqual(code, 0, err)
-        self.assertTrue(out.exists())
+        self.assertTrue(notes.exists())
+        self.assertTrue(nested.exists())
+        self.assertFalse(savefile.is_backup_name(notes.name, self.save))
+        self.assertTrue(savefile.is_backup_name(nested.name, self.save))
+
+    def test_apply_with_an_uncreatable_out_folder_leaves_the_save(self) -> None:
+        out = self.dir / "other-folder" / "out.save"
+        real_mkdir = Path.mkdir
+
+        def mkdir(path: Path, *args: Any, **kwargs: Any) -> None:
+            if path.name == "other-folder":
+                raise PermissionError("denied")
+            real_mkdir(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "mkdir", mkdir):
+            code, _, err = self.update("--base", "none", "--apply", "--out", str(out))
+        self.assertEqual(code, 2, err)
+        self.assertIn(f"cannot write --out {out}: denied", err)
+        self.assertNotIn("the save was updated", err)
+        self.assertEqual(self.save.read_bytes(), self.original)
+        self.assertEqual(self.backups(), [])
+        self.assertFalse(savefile.lock_path(self.save).exists())
+        self.assertFalse(savefile.base_folder(self.save).exists())
+
+    def test_apply_writes_out_in_a_new_folder(self) -> None:
+        out = self.dir / "made" / "deeper" / "out.save"
+        code, _, err = self.update("--base", "none", "--apply", "--out", str(out))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.read_bytes(), self.save.read_bytes())
 
     def test_out_hard_linked_to_an_older_backup_is_refused(self) -> None:
         older = self.dir / "Run.before-sub-update-2026-01-01_000000.save"
@@ -76,7 +174,7 @@ class TestOutNeverOverwritesABackup(_SaveTest):
             self.skipTest(f"no hard links here: {link_err}")
         code, _, err = self.update("--base", "none", "--apply", "--out", str(alias))
         self.assertEqual(code, 2, err)
-        self.assertIn(f"--out {alias} is a backup of the save", err)
+        self.assertIn(f"--out {alias} is a backup of the save, which must be kept", err)
         self.assertEqual(older.read_bytes(), b"older backup")
         self.assertEqual(self.save.read_bytes(), self.original)
 
@@ -92,6 +190,9 @@ class TestOutNeverOverwritesABackup(_SaveTest):
         self.assertEqual(custom.read_bytes(), self.original)  # the backup is intact
         self.assertFalse(lock.exists())
         self.assertFalse((self.dir / "Run.subupdater").exists())
+
+
+SWAP_MOUNT = '<PreviousSwapState identifier="mount"/>'
 
 
 class TestResizedSwap(unittest.TestCase):
@@ -143,6 +244,123 @@ class TestResizedSwap(unittest.TestCase):
         self.assertEqual(f.by_ident(result.root, "upgradedmount"), [])
 
 
+def pairs(a: ET.Element, b: ET.Element) -> match.Matching:
+    """Return the matching of two subs, after checking no entity is paired twice."""
+    found = match.match(m.SubModel.build(a), m.SubModel.build(b))
+    assert_one_to_one(found)
+    return found
+
+
+def assert_one_to_one(found: match.Matching) -> None:
+    """Fail when the two directions of a matching disagree (something paired twice)."""
+    forward = set(found.a_to_b.items())
+    backward = {(a, b) for b, a in found.b_to_a.items()}
+    if forward != backward:
+        raise AssertionError(f"paired twice: {forward ^ backward}")
+
+
+class TestResizedSwapGuards(unittest.TestCase):
+    """A9.3: the resized-swap pairing rules, each pinned by its own case."""
+
+    def campaign(self, *extra: str, swaps: str = SWAP_MOUNT) -> ET.Element:
+        return f.sub(f.hull(11), f.fixed(12, "upgradedmount", "80,120,40,40", swaps), *extra)
+
+    def test_the_first_previous_swap_state_is_the_original(self) -> None:
+        swaps = '<PreviousSwapState identifier="mount"/><PreviousSwapState identifier="midmount"/>'
+        new = f.sub(
+            f.hull(1),
+            f.fixed(2, "mount", "90,110,20,20"),
+            f.fixed(3, "midmount", "90,110,20,20"),
+        )
+        self.assertEqual(pairs(self.campaign(swaps=swaps), new).a_to_b.get(12), 2)
+
+    def test_a_nearer_item_of_another_identifier_is_not_paired(self) -> None:
+        new = f.sub(
+            f.hull(1), f.fixed(2, "lamp", "90,110,20,20"), f.fixed(3, "mount", "140,110,20,20")
+        )
+        found = pairs(self.campaign(), new)
+        self.assertEqual(found.a_to_b.get(12), 3)
+        self.assertNotIn(2, found.b_to_a)
+
+    def test_exactly_the_move_limit_pairs(self) -> None:
+        # Centres (100,100) and (700,100): 600 units apart.
+        new = f.sub(f.hull(1), f.fixed(2, "mount", "690,110,20,20"))
+        self.assertEqual(match.MOVE_LIMIT, 600.0)
+        self.assertEqual(pairs(self.campaign(), new).a_to_b.get(12), 2)
+
+    def test_an_already_paired_design_item_is_not_taken(self) -> None:
+        # Campaign mount 13 pairs by key with new mount 2, the nearest to the swap.
+        campaign = self.campaign(f.fixed(13, "mount", "90,110,20,20"))
+        new = f.sub(
+            f.hull(1), f.fixed(2, "mount", "90,110,20,20"), f.fixed(3, "mount", "150,110,20,20")
+        )
+        found = pairs(campaign, new)
+        self.assertEqual(found.a_to_b.get(13), 2)
+        self.assertEqual(found.a_to_b.get(12), 3)
+
+    def test_an_already_paired_swap_is_not_paired_again(self) -> None:
+        # The swap pairs by key with new's upgradedmount 2; mount 3 stays free.
+        new = f.sub(
+            f.hull(1),
+            f.fixed(2, "upgradedmount", "80,120,40,40"),
+            f.fixed(3, "mount", "90,110,20,20"),
+        )
+        found = pairs(self.campaign(), new)
+        self.assertEqual(found.a_to_b.get(12), 2)
+        self.assertNotIn(3, found.b_to_a)
+
+
+class TestWireRematch(unittest.TestCase):
+    """A9.3: rerunning match_wires never pairs an already-paired wire again."""
+
+    def test_second_pass_leaves_paired_wires_alone(self) -> None:
+        def wired(o: int, wires: int) -> ET.Element:
+            ids = [o + 4 + n for n in range(wires)]
+            return f.sub(
+                f.hull(o + 1),
+                f.fixed(
+                    o + 2,
+                    "pump",
+                    "20,70,10,10",
+                    f.panel([("input", "power", [(w, 0) for w in ids])]),
+                ),
+                f.fixed(
+                    o + 3,
+                    "battery",
+                    "70,70,10,10",
+                    f.panel([("output", "power", [(w, 1) for w in ids])]),
+                ),
+                *(f.wire(w) for w in ids),
+            )
+
+        a, b = m.SubModel.build(wired(100, 2)), m.SubModel.build(wired(0, 1))
+        found = match.match(a, b)
+        self.assertEqual(found.a_to_b.get(104), 4)
+        match.match_wires(a, b, found)
+        assert_one_to_one(found)
+        self.assertNotIn(105, found.a_to_b)
+        self.assertEqual(found.b_to_a.get(4), 104)
+
+
+class TestComponentIds(unittest.TestCase):
+    """A9.3: a Component with an empty or missing id means order pairing."""
+
+    def test_empty_or_missing_id_gives_none(self) -> None:
+        for label, value in (("empty", ""), ("missing", None)):
+            with self.subTest(label):
+                root = f.sub(f.hull(1), *logic_box(0, "0", "1"))
+                inner = f.one(root, "circuitbox").find("CircuitBox")
+                assert inner is not None
+                second = inner.findall("Component")[1]
+                if value is None:
+                    del second.attrib["id"]
+                else:
+                    second.set("id", value)
+                self.assertIsNone(units.component_ids(m.SubModel.build(root), 40))
+        whole = m.SubModel.build(f.sub(f.hull(1), *logic_box(0, "0", "1")))
+        self.assertEqual(units.component_ids(whole, 40), ["0", "1"])
+
+
 def linked_design(linked: bool) -> ET.Element:
     """Return a design whose controller is linked to its pump, or not."""
     attrs = {"linked": "3"} if linked else {}
@@ -163,6 +381,28 @@ class TestFingerprintReferences(_SaveTest):
         self.assertNotEqual(
             self.fingerprint(linked_design(False)), self.fingerprint(linked_design(True))
         )
+
+    def test_retargeting_a_link_changes_the_fingerprint(self) -> None:
+        def to(target: str) -> ET.Element:
+            return f.sub(
+                f.hull(1),
+                f.fixed(2, "controller", "20,70,10,10", linked=target),
+                f.fixed(3, "pump", "70,70,10,10"),
+                f.fixed(4, "lamp", "120,70,10,10"),
+            )
+
+        self.assertNotEqual(self.fingerprint(to("3")), self.fingerprint(to("4")))
+
+    def test_link_order_does_not_matter(self) -> None:
+        def to(targets: str) -> ET.Element:
+            return f.sub(
+                f.hull(1),
+                f.fixed(2, "controller", "20,70,10,10", linked=targets),
+                f.fixed(3, "pump", "70,70,10,10"),
+                f.fixed(4, "lamp", "120,70,10,10"),
+            )
+
+        self.assertEqual(self.fingerprint(to("3,4")), self.fingerprint(to("4,3")))
 
     def test_pin_links_count_only_through_the_wires(self) -> None:
         def wired(wire_rect: str) -> ET.Element:
@@ -270,6 +510,17 @@ class TestPinTargetIsAWire(unittest.TestCase):
         )
         with self.assertRaisesRegex(
             MergeError, r"Item pump @0,100,10,10 pin power: link target 1 \(Hull @0,100,400,100\)"
+        ):
+            run(campaign, campaign)
+
+    def test_link_to_an_item_without_a_wire_is_refused(self) -> None:
+        campaign = f.sub(
+            f.hull(1),
+            f.fixed(2, "pump", "0,100,10,10", f.panel([("input", "power", [(3, 0)])])),
+            f.fixed(3, "battery", "50,100,10,10"),
+        )
+        with self.assertRaisesRegex(
+            MergeError, r"link target 3 \(Item battery @50,100,10,10\) is not a wire"
         ):
             run(campaign, campaign)
 
