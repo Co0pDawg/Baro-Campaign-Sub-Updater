@@ -20,7 +20,9 @@ and even then it makes a backup first, but a copy of your own costs nothing.
 - Keeps everything the campaign did to the sub: cargo, item condition, upgrades, water and oxygen,
   battery charge, switch and door states, purchased item swaps, and items you attached yourself.
   An item you bought a swap for keeps all its own settings: the designer's settings describe the
-  item it replaced, so none of them apply to it.
+  item it replaced, so none of them apply to it. When the swap changed the item's size (and so its
+  outline), it is still matched with the designer's original item nearest to it (within 600 units,
+  and only when exactly one is nearest), so it is neither removed nor added back.
 - Replaces a circuit box as a whole when the designer changed its layout, and otherwise keeps it
   with its memory, applying the designer's component settings.
 - Puts cargo that lost its place (its cabinet was removed, its room is gone, or its position can't
@@ -29,7 +31,8 @@ and even then it makes a backup first, but a copy of your own costs nothing.
 - Never imports the designer's starting stock: your campaign already has its own.
 - Checks the inputs first (every entity has its own ID) and the result before writing anything:
   unique IDs, no broken references, every piece of your cargo still present, wires linked at most
-  twice, circuit boxes in loadable order.
+  twice and every pin link pointing at a wire, every circuit box component's backing item readable,
+  circuit boxes in loadable order.
 
 ## What it doesn't do
 
@@ -86,8 +89,11 @@ File names use the save's name without `.save` (its stem). For `My Campaign.save
   add `--assume-closed`. If the save can't be written (for example the game still holds it), it
   stops with an error that names the backup. If the save was written but the base (or `--out`)
   could not be, the error says the save was updated and names the backup.
-- `--out` and `--report` can't name the save, `--new`, `--base` or each other (checked before
-  anything is read).
+- `--out` and `--report` can't name the save, `--new`, `--base` or each other, or sit under a file
+  instead of a folder (checked before anything is read); an output that can't be written is a usage
+  error (exit 2). With `--apply`, `--out` can't be a backup of the save either (named
+  `<stem>.before-sub-update-*.save` beside it, or the same file as one), and if it turns out to be
+  the backup just made, the tool stops before the save is touched.
 - `--report <file>` also writes the report to a file (before `--apply` replaces the save).
 - `--drop-unmatched` removes every campaign item and wire the new design doesn't have, in both
   modes: attachable items, items something still points at, wires to items you placed, and, with a
@@ -126,7 +132,7 @@ Most players have no base: Steam replaces the Workshop copy when the sub updates
    matches and the stored base is skipped ("skipped stored base ...: the campaign no longer
    matches what was applied"). It also records the campaign's design from before each update that
    changed it (the last 20), so a save restored from any of its backups is caught even when the
-   update changed only settings. An item you bought a swap for is compared by the design's
+   update changed only settings or links between items. An item you bought a swap for is compared by the design's
    original item identifier, but a swap to an item of a different size moves its outline, so the
    stored base is then skipped and the tool falls back to the snapshots or a two-way merge (which
    resets settings you changed on design items). Pass `--base <file>` with the design you last
@@ -137,8 +143,9 @@ Most players have no base: Steam replaces the Workshop copy when the sub updates
    The stored base is trusted: when it scores at least 98% it is used, ahead of every snapshot.
    Otherwise (or when it can't be read) the report says so ("skipped stored base") and the tool uses
    the best snapshot scoring at least 98%, the oldest on equal scores. The report says which base it
-   used, or "no base found: two-way merge", lists any snapshot it couldn't read ("skipped
-   candidate"), and ends with a hint when it picked a base itself: run again with `--base none` to
+   used, or "no base found: two-way merge", lists any snapshot it couldn't read or whose entity IDs
+   are repeated or missing ("skipped candidate"; a stored base like that is "skipped stored base"),
+   and ends with a hint when it picked a base itself: run again with `--base none` to
    ignore it.
 4. **Already up to date.** When the stored base is identical to the new design (including its
    wiring), the report says "already up to date with this design", and the three-way merge keeps
@@ -177,10 +184,12 @@ You can also give a base by hand with `--base <old.sub>`: an old copy from
 - An attachable item you removed comes back only if the designer still has it.
 - A circuit box is compared by its layout (components, their places, its wires and connection
   labels). With the same layout the campaign's box stays, memory included, and the designer's
-  component settings apply; with a different layout the designer's box replaces it, which resets the
+  component settings apply, each to the component with the same component id (or, when the ids
+  aren't all distinct, in component order); with a different layout the designer's box replaces it, which resets the
   values its memory components learned in play.
 - An item the designer moved is matched only within 600 units, unless it is the only one of its kind
-  missing on each side; otherwise it counts as removed and added.
+  missing on each side; otherwise it counts as removed and added. With a base, a wire whose end the
+  designer moved is still the same wire, so one you removed stays removed.
 
 ## Report
 

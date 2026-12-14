@@ -50,3 +50,16 @@ First release.
   part of the design fingerprint. Two-way merges no longer keep a campaign-only item only because a
   waypoint or wall links to it. A kept circuit box whose component count differs from the new one is
   a report warning. Leftover crates go to the new design's cargo spawn.
+- `--apply` never writes `--out` over a backup: a backup-named `--out` (or one hard-linked to a
+  backup) is refused before anything is read, and an `--out` that turns out to be the new backup
+  stops the update before the save is replaced. An output under a file, or that can't be written,
+  is a usage error naming the path.
+- A purchased swap that changed the item's size is matched with the nearest design item of its
+  original identifier (unambiguous, within 600 units) instead of being removed and re-imported.
+- The design fingerprint covers links between design entities, so a save restored after a
+  link-only update is caught. With a base, a wire whose end the designer moved is still matched, so
+  a wire the player removed stays removed.
+- Every circuit box in the result has its components' `backingitemid` checked, and every pin link
+  must point at a wire item. Snapshot candidates and the stored base with repeated or missing
+  entity IDs are skipped with a note. A kept box pairs its components by component id when every
+  one has a distinct id.
