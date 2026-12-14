@@ -124,8 +124,8 @@ Most players have no base: Steam replaces the Workshop copy when the sub updates
    `<stem>.subupdater/<sub>.sub`, so the next update has a base. Beside it, `<sub>.sub.json`
    records the campaign it produced; if you restore or replace the save, the campaign no longer
    matches and the stored base is skipped ("skipped stored base ...: the campaign no longer
-   matches what was applied"). The check covers the layout (walls, rooms, fixed items), not
-   settings.
+   matches what was applied"). It also records the campaign's design from before the update, so a
+   save restored from its backup is caught even when the update changed only settings.
 3. **Automatic choice.** Without `--base`, the tool scores the stored base and the snapshots of the
    same sub by how closely each matches your campaign's design (the lower of the share of the
    campaign found in it and the share of it found in the campaign, leaving out attachable items).

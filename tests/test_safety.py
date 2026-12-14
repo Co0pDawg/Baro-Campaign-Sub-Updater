@@ -247,7 +247,7 @@ class TestApplySafety(_TempDirTest):
         self.assertEqual((self.base_dir / "Test Sub.sub").read_bytes(), self.new.read_bytes())
         meta = json.loads((self.base_dir / "Test Sub.sub.json").read_text(encoding="utf-8"))
         merged = m.SubModel.build(subxml.parse_sub(sub_entry(self.save)))
-        self.assertEqual(meta, {"campaign_keys_sha256": bases.keys_hash(merged)})
+        self.assertEqual(meta["campaign_keys_sha256"], bases.keys_hash(merged))
         self.assertFalse(self.lock.exists())
         self.assertEqual(list(self.dir.glob(".*.tmp")) + list(self.base_dir.glob(".*.tmp")), [])
 
@@ -389,6 +389,28 @@ class TestStoredBaseValidity(_TempDirTest):
         self.assertIn("no base found: two-way merge", out)
         self.assertIn("Capacity: '100' -> '200'", out)
         self.assertIn("Design changes applied: added: 1\n  Item pump", out)
+
+    def test_restore_after_settings_only_update_is_caught(self) -> None:
+        self.new.write_bytes(f.gz_sub(f.sub(*f.design(0, capacity="200"))))
+        self.assertEqual(self.update("--base", "none", "--apply")[0], 0)
+        code, out, err = self.update()  # not restored: still trusted, up to date
+        self.assertEqual(code, 0, err)
+        self.assertIn("(stored base, score", out)
+        self.assertIn("already up to date", out)
+        self.save.write_bytes(self.original)  # the player restores the old save
+        code, out, err = self.update()
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"skipped stored base {self.stored}: the campaign no longer", out)
+        self.assertIn("Capacity: '100' -> '200'", out)
+
+    def test_no_design_change_stores_no_pre_update_fingerprint(self) -> None:
+        self.new.write_bytes(f.gz_sub(campaign()))
+        self.assertEqual(self.update("--base", "none", "--apply")[0], 0)
+        meta = json.loads(savefile.stored_meta_path(self.stored).read_text(encoding="utf-8"))
+        self.assertNotIn("pre_update_fingerprint_sha256", meta)
+        code, out, err = self.update()
+        self.assertEqual(code, 0, err)
+        self.assertIn("(stored base, score", out)
 
     def test_missing_or_unreadable_meta_is_no_match(self) -> None:
         self.assertEqual(self.update("--base", "none", "--apply")[0], 0)

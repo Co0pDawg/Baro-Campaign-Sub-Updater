@@ -283,6 +283,17 @@ def keys_hash(model: m.SubModel) -> str:
     return hashlib.sha256(json.dumps(keys).encode("utf-8")).hexdigest()
 
 
+def fingerprint_hash(model: m.SubModel) -> str:
+    """Return the sha256 of a sub's design fingerprint (layout, settings and wiring).
+
+    Stored beside the stored base as the campaign's fingerprint before `--apply`,
+    so a save restored from its backup is recognised even when the update
+    changed only settings (which `keys_hash` does not cover).
+    """
+    lines = sorted(f"{key!r}\x00{count}" for key, count in design_fingerprint(model).items())
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
 def score(campaign: m.SubModel, candidate: m.SubModel) -> float:
     """Return how well a candidate base fits the campaign, from 0 to 1.
 
@@ -375,7 +386,11 @@ def _applied_to(stored: Path, camp_model: m.SubModel) -> bool:
         meta = json.loads(savefile.stored_meta_path(stored).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return isinstance(meta, dict) and meta.get("campaign_keys_sha256") == keys_hash(camp_model)
+    if not isinstance(meta, dict) or meta.get("campaign_keys_sha256") != keys_hash(camp_model):
+        return False
+    before = meta.get("pre_update_fingerprint_sha256")
+    # Still the design from before the update: the save was restored from its backup.
+    return not (isinstance(before, str) and before and before == fingerprint_hash(camp_model))
 
 
 def choose_base(

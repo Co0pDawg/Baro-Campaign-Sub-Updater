@@ -59,12 +59,15 @@ class StoredBase:
 
     `campaign_keys_sha256` identifies the campaign the design was applied to
     (`bases.keys_hash` of the merged sub), so a restored or replaced save does
-    not trust it.
+    not trust it. `pre_update_fingerprint_sha256` (`bases.fingerprint_hash` of the
+    campaign before the update, set only when the update changed its design)
+    catches a restore after a settings-only update.
     """
 
     entry_name: str
     data: bytes
     campaign_keys_sha256: str
+    pre_update_fingerprint_sha256: str = ""  # campaign design before the update, when it changed
 
 
 def backup_path(save: Path, now: datetime.datetime | None = None) -> Path:
@@ -192,7 +195,10 @@ def _apply_locked(
             target = stored_base_path(save, base.entry_name)
             if not target.parent.is_dir():
                 made_dir = target.parent
-            meta = json.dumps({"campaign_keys_sha256": base.campaign_keys_sha256}).encode()
+            fields = {"campaign_keys_sha256": base.campaign_keys_sha256}
+            if base.pre_update_fingerprint_sha256:
+                fields["pre_update_fingerprint_sha256"] = base.pre_update_fingerprint_sha256
+            meta = json.dumps(fields).encode()
             meta_target = stored_meta_path(target)
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
