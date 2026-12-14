@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
 
-from subupdater import bases, savefile, subxml, validate
+from subupdater import bases, match, savefile, subxml, validate
 from subupdater import model as m
 from subupdater.errors import MergeError
 from tests import fixtures as f
@@ -114,6 +114,12 @@ class TestResizedSwap(unittest.TestCase):
                 self.assertEqual(result.report.added, [])
                 self.assertEqual(result.report.removed, [])
 
+    def test_base_side_pairs_the_campaign_swap(self) -> None:
+        base = f.sub(f.hull(21), f.fixed(22, "mount", "90,110,20,20"))
+        campaign = f.sub(f.hull(11), self.swapped())
+        found = match.match(m.SubModel.build(base), m.SubModel.build(campaign))
+        self.assertEqual(found.a_to_b.get(22), 12)
+
     def test_tie_or_too_far_leaves_it_unmatched(self) -> None:
         cases = {
             "tie": [f.fixed(2, "mount", "50,120,40,40"), f.fixed(3, "mount", "110,120,40,40")],
@@ -157,6 +163,18 @@ class TestFingerprintReferences(_SaveTest):
         self.assertNotEqual(
             self.fingerprint(linked_design(False)), self.fingerprint(linked_design(True))
         )
+
+    def test_pin_links_count_only_through_the_wires(self) -> None:
+        def wired(wire_rect: str) -> ET.Element:
+            wire = f.wire(4).replace('rect="0,0,10,10"', f'rect="{wire_rect}"')
+            return f.sub(
+                f.hull(1),
+                f.fixed(2, "pump", "20,70,10,10", f.panel([("input", "power", [(4, 0)])])),
+                f.fixed(3, "battery", "70,70,10,10", f.panel([("output", "power", [(4, 1)])])),
+                wire,
+            )
+
+        self.assertEqual(self.fingerprint(wired("0,0,10,10")), self.fingerprint(wired("5,5,10,10")))
 
     def test_cargo_references_do_not_count(self) -> None:
         def stocked(slots: list[list[int]]) -> ET.Element:
@@ -333,6 +351,14 @@ class TestBoxComponentsById(unittest.TestCase):
     def test_reordered_campaign_box_gets_the_setting_on_the_right_component(self) -> None:
         result = run(self.box(100, "1", True), self.box(0, "2"), self.box(500, "1"))
         self.assertEqual(result.report.boxes_replaced, [])
+        self.assertEqual(self.timeframes(result.root), {"141": "1", "142": "2"})
+
+    def test_different_id_sets_fall_back_to_component_order(self) -> None:
+        camp = self.box(100, "1")
+        inner = f.one(camp, "circuitbox").find("CircuitBox")
+        assert inner is not None
+        inner.findall("Component")[1].set("id", "5")  # campaign ids 0,5; new and base 0,1
+        result = run(camp, self.box(0, "2"), self.box(500, "1"))
         self.assertEqual(self.timeframes(result.root), {"141": "1", "142": "2"})
 
     def test_duplicate_ids_fall_back_to_component_order(self) -> None:

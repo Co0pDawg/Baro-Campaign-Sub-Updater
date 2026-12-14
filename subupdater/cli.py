@@ -169,8 +169,8 @@ def _check_paths(
     """Refuse unusable output paths, before anything is read.
 
     An output may not be an input or another output, nor sit under a file
-    instead of a folder. With `backups_of` (the save, under `--apply`), an
-    output may not be one of its backups: named like one beside it, or the
+    instead of a folder. With `backups_of` (the save, under `--apply`),
+    `--out` may not be one of its backups: named like one beside it, or the
     same file as an existing one.
     """
     given_in = [(label, path) for label, path in inputs.items() if path is not None]
@@ -180,7 +180,7 @@ def _check_paths(
             if savefile.same_file(path, other_path):
                 raise UsageError(f"{label} {path} is the same file as {other}; pick another path")
         _check_folder(label, path)
-        if backups_of is not None and _is_backup(path, backups_of):
+        if label == "--out" and backups_of is not None and _is_backup(path, backups_of):
             raise UsageError(
                 f"{label} {path} is a backup of the save, which --apply must keep; "
                 "pick another path"

@@ -202,8 +202,9 @@ Read it before `--apply`.
 
 `0` success; `1` the merge or its validation failed, `--apply` refused (the game is running, the
 save changed, the lock is taken) or failed (the message says whether the save was updated, and
-names the backup), or `list` found an unreadable sub; `2` bad usage or an input that isn't a save
-or a sub.
+names the backup), or `list` found an unreadable sub; `2` bad usage, an input that isn't a save
+or a sub, or an output path that can't be used (including an `--out` that is the backup `--apply`
+just made, which stops before the save is touched).
 
 ## Development
 
