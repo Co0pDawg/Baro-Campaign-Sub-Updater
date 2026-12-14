@@ -127,7 +127,10 @@ Most players have no base: Steam replaces the Workshop copy when the sub updates
    matches what was applied"). It also records the campaign's design from before each update that
    changed it (the last 20), so a save restored from any of its backups is caught even when the
    update changed only settings. An item you bought a swap for is compared by the design's
-   original item identifier.
+   original item identifier, but a swap to an item of a different size moves its outline, so the
+   stored base is then skipped and the tool falls back to the snapshots or a two-way merge (which
+   resets settings you changed on design items). Pass `--base <file>` with the design you last
+   applied to keep them.
 3. **Automatic choice.** Without `--base`, the tool scores the stored base and the snapshots of the
    same sub by how closely each matches your campaign's design (the lower of the share of the
    campaign found in it and the share of it found in the campaign, leaving out attachable items).

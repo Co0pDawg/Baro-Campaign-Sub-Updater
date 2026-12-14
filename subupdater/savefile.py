@@ -64,12 +64,15 @@ class StoredBase:
     campaign before the update, set only when the update changed its design) is
     added to the `pre_update_fingerprints` already stored, which catch a save
     restored from any of its backups even after a settings-only update.
+    `applied_fingerprint` (the merged campaign's) is removed from that list, so
+    rolling back to an earlier design keeps the stored base trusted.
     """
 
     entry_name: str
     data: bytes
     campaign_keys_sha256: str
     pre_update_fingerprint: str = ""  # campaign design before the update, when it changed
+    applied_fingerprint: str = ""  # campaign design after the update (never a restore)
 
 
 def pre_update_fingerprints(meta: object) -> list[str]:
@@ -102,6 +105,9 @@ def _stored_meta(meta_path: Path, base: StoredBase) -> bytes:
     prints = pre_update_fingerprints(old)
     if base.pre_update_fingerprint:
         prints.append(base.pre_update_fingerprint)
+    # The design just applied is the current one, not a restore: a rollback to an
+    # earlier design must not make every later rerun skip the stored base.
+    prints = [p for p in prints if p != base.applied_fingerprint]
     fields = {
         "campaign_keys_sha256": base.campaign_keys_sha256,
         "pre_update_fingerprints": prints[-MAX_PRE_UPDATE_FINGERPRINTS:],

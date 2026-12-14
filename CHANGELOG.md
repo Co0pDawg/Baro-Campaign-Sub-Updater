@@ -40,7 +40,8 @@ First release.
   before replacing the save and moves it in after, and says the save was updated when a later step
   fails. The stored base records a hash of the campaign it produced (a purchased swap counts as the
   design's original item) and the campaign's design before each update (the last 20), and is
-  skipped when the save was restored from any backup or replaced.
+  skipped when the save was restored from any backup or replaced. Rolling back to an earlier design
+  keeps it trusted.
 - The snapshot cache writes blobs and `index.json` atomically, rewrites a damaged blob, rebuilds an
   unreadable index (keeping it as `index.json.bad-<date_time>`), records `time` (UTC) and `seq` so
   equal scores go to the oldest snapshot, lists unreadable `filelist.xml` files and retries them, and with

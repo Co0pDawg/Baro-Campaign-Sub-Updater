@@ -534,6 +534,16 @@ class TestStoredBaseValidity(_TempDirTest):
             out,
         )
 
+    def test_rollback_to_an_earlier_design_keeps_the_stored_base(self) -> None:
+        self.new.write_bytes(f.gz_sub(f.sub(*f.design(0, capacity="200"))))
+        self.assertEqual(self.update("--base", "none", "--apply")[0], 0)
+        self.new.write_bytes(f.gz_sub(f.sub(*f.design(0, capacity="100"))))
+        self.assertEqual(self.update("--apply")[0], 0)  # the designer rolled back
+        code, out, err = self.update()
+        self.assertEqual(code, 0, err)
+        self.assertIn("(stored base, score", out)
+        self.assertIn("already up to date", out)
+
     def test_missing_or_unreadable_meta_is_no_match(self) -> None:
         self.assertEqual(self.update("--base", "none", "--apply")[0], 0)
         meta = savefile.stored_meta_path(self.stored)
