@@ -16,8 +16,8 @@ First release.
   campaign's value without a base; tags merge as a set; a purchased swap keeps its identifier and
   settings (the design's describe another prefab).
 - Circuit boxes are compared by layout: the same layout keeps the campaign's box and memory and
-  merges component settings; a different layout replaces the unit. Wiring is rebuilt; cargo that loses its place goes into crates at the
-  cargo spawn.
+  merges component settings; a different layout replaces the unit. Wiring is rebuilt; cargo that
+  loses its place goes into crates at the cargo spawn.
 - Automatic base: the stored base from the last `--apply` is trusted when it scores high enough (a
   rerun keeps the player's changes since and says "already up to date"); otherwise the report says
   why and snapshot-cache copies of the same sub are scored both ways. A snapshot identical to the new
@@ -28,7 +28,23 @@ First release.
 - Save entry names that could escape the save folder are refused.
 - `--apply` refuses while the game runs (or when that can't be told, unless `--assume-closed`),
   backs the save up, re-checks its hash and writes atomically. A failed write (such as the game
-  holding the file) is a clear error naming the backup; `--out` can't be the save with `--apply`.
+  holding the file) is a clear error naming the backup.
 - Reports and `list` print on any console (characters it can't show become `?`).
 - Validation before anything is written: IDs, references, containers, cargo conservation, wires,
-  circuit box order and an XML round trip.
+  circuit box order and an XML round trip. Inputs with duplicate, missing or zero entity IDs, or a
+  circuit box component with a malformed `backingitemid`, are refused.
+- Corrupt input (bad gzip or zlib data, an undecodable or repeated entry name, an empty save) is a
+  clear error, never a traceback; `list` marks an unreadable sub and exits 1 after listing the rest.
+- `--out` and `--report` may not name the save, an input or each other (checked before reading).
+- `--apply` holds a lock file, never overwrites a backup (`-2`, `-3`, ...), stages the stored base
+  before replacing the save and moves it in after, and says the save was updated when a later step
+  fails. The stored base records a hash of the campaign it produced and is skipped when the save was
+  restored or replaced.
+- The snapshot cache writes blobs and `index.json` atomically, rewrites a damaged blob, rebuilds an
+  unreadable index (keeping it as `index.json.bad-<date_time>`), records `time` and `seq` so equal
+  scores go to the oldest snapshot, lists unreadable `filelist.xml` files and retries them, and with
+  `--game-dir` also snapshots the vanilla subs in `Content/Submarines`.
+- Root attribute changes (such as price or description) are reported, counted as design changes and
+  part of the design fingerprint. Two-way merges no longer keep a campaign-only item only because a
+  waypoint or wall links to it. A kept circuit box whose component count differs from the new one is
+  a report warning. Leftover crates go to the new design's cargo spawn.

@@ -19,13 +19,17 @@ and even then it makes a backup first, but a copy of your own costs nothing.
 - Moves items the designer moved, keeping the campaign's item (and what is inside it).
 - Keeps everything the campaign did to the sub: cargo, item condition, upgrades, water and oxygen,
   battery charge, switch and door states, purchased item swaps, and items you attached yourself.
+  An item you bought a swap for keeps all its own settings: the designer's settings describe the
+  item it replaced, so none of them apply to it.
 - Replaces a circuit box as a whole when the designer changed its layout, and otherwise keeps it
   with its memory, applying the designer's component settings.
-- Puts cargo that lost its place (its cabinet was removed, or its room is gone) into metal crates at
-  the sub's cargo spawn point, and lists it in the report.
+- Puts cargo that lost its place (its cabinet was removed, its room is gone, or its position can't
+  be read) into metal crates at the new design's cargo spawn point (or the campaign's, or the
+  middle of the first room), and lists it in the report.
 - Never imports the designer's starting stock: your campaign already has its own.
-- Checks the result before writing anything: unique IDs, no broken references, every piece of your
-  cargo still present, wires linked at most twice, circuit boxes in loadable order.
+- Checks the inputs first (every entity has its own ID) and the result before writing anything:
+  unique IDs, no broken references, every piece of your cargo still present, wires linked at most
+  twice, circuit boxes in loadable order.
 
 ## What it doesn't do
 
@@ -61,19 +65,34 @@ settings overrides these.
     baro-sub-update update "My Campaign.save" --new "path/to/New Version.sub" --sub "My Sub.sub"
     baro-sub-update update "My Campaign.save" --new "path/to/New Version.sub" --sub "My Sub.sub" --apply
 
-- `list` shows the save's files, and for each sub its name and entity counts.
-- `update` is a dry run by default: it writes `<save>.updated.save` beside the original and prints a
+File names use the save's name without `.save` (its stem). For `My Campaign.save`:
+
+- the dry run writes `My Campaign.updated.save`;
+- `--apply` backs up to `My Campaign.before-sub-update-2026-12-13_193000.save` (date and time);
+- the stored base goes to `My Campaign.subupdater/My Sub.sub`, with `My Sub.sub.json` beside it;
+- while `--apply` runs it holds the lock file `My Campaign.subupdater.lock`.
+
+- `list` shows the save's files, and for each sub its name and entity counts. A sub it can't read is
+  shown as `sub: unreadable (<reason>)`; the rest is still listed, and it exits with `1`.
+- `update` is a dry run by default: it writes `<stem>.updated.save` beside the original and prints a
   report. Read the report, then run it again with `--apply` to replace the original.
 - `--sub` is needed when the save holds several subs (every sub you own is in the save).
-- `--apply` refuses while the game is running, backs the save up to
-  `<save>.before-sub-update-<date_time>.save`, checks the save hasn't changed since it was read,
-  writes it atomically and checks the written file. When it can't tell whether the game is running
-  (the process list can't be read), it refuses unless you close the game and add `--assume-closed`.
-  If the save can't be written (for example the game still holds it), it stops with an error that
-  names the backup. `--out` can't be the save itself together with `--apply`.
-- `--report <file>` also writes the report to a file.
-- `--drop-unmatched` also removes attachable items that are in the campaign but not in the new
-  design (by default they are kept, see below).
+- `--apply` refuses while the game is running, takes the lock file (a second update on the same save
+  stops with "another update is running on this save"; if no update is running, the lock is stale:
+  delete it), backs the save up to `<stem>.before-sub-update-<date_time>.save` (adding `-2`, `-3`, ...
+  rather than overwriting an existing backup), checks the save hasn't changed since it was read,
+  writes it atomically, checks the written file and then stores the base. When it can't tell whether
+  the game is running (the process list can't be read), it refuses unless you close the game and
+  add `--assume-closed`. If the save can't be written (for example the game still holds it), it
+  stops with an error that names the backup. If the save was written but the base (or `--out`)
+  could not be, the error says the save was updated and names the backup.
+- `--out` and `--report` can't name the save, `--new`, `--base` or each other (checked before
+  anything is read).
+- `--report <file>` also writes the report to a file (before `--apply` replaces the save).
+- `--drop-unmatched` removes every campaign item and wire the new design doesn't have, in both
+  modes: attachable items, items something still points at, wires to items you placed, and, with a
+  base, even items and wires the base shows you added. Their contents go to crates. By default
+  they are kept (see below).
 - `--keep-player-wires` (two-way) keeps every campaign wire the new design lacks, as long as an item
   it connects is still there (by default only wires to items you placed are kept, see below).
 - `--force` merges even when the new sub doesn't look like the campaign's: by default the tool stops
@@ -95,10 +114,18 @@ Most players have no base: Steam replaces the Workshop copy when the sub updates
        baro-sub-update snapshot
 
    It copies every sub in your installed Workshop mods (and, with `--game-dir <game folder>`, your
-   `LocalMods`) into `<save folder>/SubUpdater/snapshots/`, with an `index.json` saying where each
-   came from. It's cheap, and it keeps every version you ever had.
+   `LocalMods` and the vanilla subs in `Content/Submarines`) into `SubUpdater/snapshots/` in the
+   game data folder (the folder in "Where saves live" above; `--data-dir <folder>` picks another,
+   and `update` and `merge` take the same `--data-dir`), with an `index.json` saying where and
+   when each came from. It's cheap, and it keeps every version you ever had. A damaged snapshot is
+   rewritten, and an unreadable `index.json` is kept as `index.json.bad-<date_time>` and rebuilt
+   from the cached subs.
 2. **The stored base.** After a successful `--apply`, the tool stores the new design as
-   `<save>.subupdater/<sub>.sub`, so the next update has a base.
+   `<stem>.subupdater/<sub>.sub`, so the next update has a base. Beside it, `<sub>.sub.json`
+   records the campaign it produced; if you restore or replace the save, the campaign no longer
+   matches and the stored base is skipped ("skipped stored base ...: the campaign no longer
+   matches what was applied"). The check covers the layout (walls, rooms, fixed items), not
+   settings.
 3. **Automatic choice.** Without `--base`, the tool scores the stored base and the snapshots of the
    same sub by how closely each matches your campaign's design (the lower of the share of the
    campaign found in it and the share of it found in the campaign, leaving out attachable items).
@@ -127,17 +154,18 @@ You can also give a base by hand with `--base <old.sub>`: an old copy from
   A campaign item that isn't in the new design is kept when you could have placed it (an attachable
   item) or when something kept still points at it (for example a core a machine spawned and linked
   to itself); it is listed as "kept" with the reason. Other campaign items that aren't in the new
-  design are removed, and their contents go to crates. With a base, an item the base doesn't have is
-  always kept, and one the designer removed is removed.
+  design are removed, and their contents go to crates. A link from a waypoint or a wall doesn't
+  count: the new design owns those and rewrites their links. With a base, an item the base doesn't
+  have is always kept (unless `--drop-unmatched`), and one the designer removed is removed.
 - Wires are decided after items. A wire left with nothing to connect is removed in every mode.
   Without a base, a campaign wire the new design lacks is removed when both its ends are items the
   new design also has (the designer rewired them), and kept when it connects an item you placed.
 - Without a base, the new design's settings win on every matched item, except campaign state (damage,
   charge, water, switch states, purchased swaps, and anything an upgrade changed) and soft state:
   values you or signals change in play but a designer also sets (door messages, recharge speeds,
-  planter water, signal and memory component values), which keep the campaign's. With a base, soft
-  state takes the designer's value only where the designer changed it. Other settings you changed in
-  play, such as a label's text, go back to the designer's.
+  planter water, signal and memory component values), which keep the campaign's. Without a base,
+  other settings you changed in play, such as a label's text, go back to the designer's. With a
+  base, soft state takes the designer's value only where the designer changed it.
 - Item tags are merged as a set: tags mods or play added stay, and the designer's new tags are added.
 - Links between items (`linked`) are merged: the campaign keeps its own links and gains the
   designer's new ones.
@@ -152,12 +180,16 @@ You can also give a base by hand with `--base <old.sub>`: an old copy from
 ## Report
 
 The report lists the input counts, design changes applied (added, removed, moved, attribute changes,
-circuit boxes replaced), player changes respected, leftovers by item, designer stock skipped,
-references removed and warnings. Read it before `--apply`.
+the sub's own settings such as its price or description included, circuit boxes replaced), player
+changes respected, leftovers by item, designer stock skipped, references removed and warnings.
+Read it before `--apply`.
 
 ## Exit codes
 
-`0` success, `1` the merge or its validation failed (nothing written), `2` bad usage.
+`0` success; `1` the merge or its validation failed, `--apply` refused (the game is running, the
+save changed, the lock is taken) or failed (the message says whether the save was updated, and
+names the backup), or `list` found an unreadable sub; `2` bad usage or an input that isn't a save
+or a sub.
 
 ## Development
 

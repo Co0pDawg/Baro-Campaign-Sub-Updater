@@ -1,104 +1,15 @@
-<!-- orc standards: stacks=powershell,python; imports=; sha256=0bb629b2ee9389329dfe176e686138d7148f8f903ab20ad913db459433f10144 -->
+<!-- orc standards: stacks=python; imports=; sha256=0bb629b2ee9389329dfe176e686138d7148f8f903ab20ad913db459433f10144 -->
 # Coding standards
 
 Builders follow the sections for the stacks they touch. Refuters check each diff against the Review checklist of every section whose stack the diff touches. The team may edit this file, but a re-apply (`tools/orc.mjs standards apply` in the setup checkout) then needs `--force`, which keeps a backup.
 
 Contents:
 
-- PowerShell (`powershell`)
 - Python (`python`)
-
-## PowerShell
-
-Rules for PowerShell scripts, modules and manifests. PSScriptAnalyzer enforces most of the mechanical rules; Pester covers behavior. Notes marked "(5.1)" or "(7+)" concern Windows PowerShell 5.1 versus PowerShell 7.
-
-### Tooling and formatting
-- Use PSScriptAnalyzer, the static checker for scripts and modules, over the whole project with `Invoke-ScriptAnalyzer -Path . -Recurse`, and use its `Severity` setting to choose which levels (such as Error and Warning) are reported. [2][9]
-- Keep rule choices in a `PSScriptAnalyzerSettings.psd1` at the repo root, which the analyzer finds when given the project root. [9]
-- Suppress a rule with `SuppressMessageAttribute`, use its `Scope` and `Target` to limit the suppression, and record the reason in `Justification`. [9]
-- Run the compatibility rules (`PSUseCompatibleSyntax`, `PSUseCompatibleCommands`) when a script must run on more than one PowerShell version. [9]
-- Indent code consistently and avoid backtick line continuation. [3]
-- State in the script's documentation which PowerShell version it targets. [3]
-
-### Naming
-- Name each function `Verb-Noun`, capitalizing every word, with the verb taken from `Get-Verb` and a singular noun. [1][4]
-- Never use a synonym of an approved verb (`Remove`, not `Delete`), and avoid the reserved verbs `ForEach`, `Ping`, `Sort`, `Tee` and `Where`. [1]
-- Put a short prefix at the start of the noun (`Get-AcmeConfig`) so your names are unlikely to collide with commands that ship or are written later. [4]
-- Reuse the standard parameter names and casing (`ComputerName`, not `Computer` or `Server`). [4]
-
-### Language and API usage
-- Turn on strict mode with `Set-StrictMode -Version 3.0`; it makes uninitialized variables, references to missing properties and invalid array indexes errors. [5]
-- Prefer a pinned version over `-Version Latest`, because the meaning of `Latest` can change in newer releases. [5]
-- Declare functions with `[CmdletBinding()]` and a `param()` block, which adds the common parameters such as `-Verbose` and `-Debug`. [4][7]
-- Give every parameter a type, mark required ones `[Parameter(Mandatory)]`, and validate with attributes such as `[ValidateNotNullOrEmpty()]`. [4]
-- Do not give a mandatory parameter a default value; for an optional one, combine a validation attribute with a default. [4]
-- Do not hardcode values that belong in parameters, such as computer names. [3][4]
-- Do not use aliases (`gci`, `%`, `?`, `iex`) or positional parameters in saved code; spell out cmdlets and name parameters. [3][4]
-- Give functions whose verbs change state (`Set`, `New`, `Remove`, `Update`) `[CmdletBinding(SupportsShouldProcess)]`, and call `$PSCmdlet.ShouldProcess(...)` to confirm the change. [3][7]
-- Set `ConfirmImpact` only together with `SupportsShouldProcess`; the prompt appears only when the impact is at or above `$ConfirmPreference`. [7]
-- Do not default a `[switch]` parameter to `$true`. [3]
-- Avoid global variables and assigned variables that are never used. [3]
-- Use `Write-Verbose` for progress diagnostics rather than inline comments. [4]
-- Reserve `Write-Host` for text meant only for the console. [3]
-- Accept pipeline input with `ValueFromPipeline` and process it in a `process` block. [4]
-- (5.1 vs 7+) Do not use `??`, `??=` or `?.` in scripts that must still run on Windows PowerShell 5.1. [10]
-- (5.1 vs 7+) Do not rely on cmdlets absent from PowerShell 7 (for example the `*-Transaction` and `*-EventLog` cmdlets) in cross-version scripts. [10]
-- (5.1 vs 7+) Run PowerShell 7 as `pwsh` and Windows PowerShell as `powershell.exe`; the two can be installed side by side. [10]
-- (5.1 vs 7+) Pass `-Encoding` explicitly when writing files that other tools or versions will read: in 5.1 `Out-File` writes UTF-16LE and `Set-Content` uses the ANSI code page, while 7 writes UTF-8 without a BOM. [12]
-
-### Errors, logging and nulls
-- Use `-ErrorAction Stop` on cmdlet calls inside `try`/`catch`, because only terminating errors are caught. [3][4]
-- For calls that are not cmdlets, such as .NET methods, set `$ErrorActionPreference` to `Stop`, since `-ErrorAction` cannot be passed. [3][4]
-- Avoid changing `$ErrorActionPreference` globally; a change made in a local scope reverts when that scope exits. [4][6]
-- Do not leave a `catch` block empty. [3]
-- Do not use `$?` or a null check as the way to detect failure. [3]
-- (7+) On versions that have `$PSNativeCommandUseErrorActionPreference`, a native command's non-zero exit code raises no error by default (the variable defaults to `$false`); set it to `$true` or check `$LASTEXITCODE` after the call. [6]
-- Copy `$Error[0]`, the most recent error, into your own variable before handling it. [3]
-
-### Testing
-- Write Pester tests in `*.Tests.ps1` files, grouped with `Describe` and `Context`, with each check in an `It` block that uses `Should`. [11]
-- Put shared setup in `BeforeAll`, and use Pester's mocking (`Mock`) for dependencies. [11]
-- Run the suite with `Invoke-Pester` from the CI build script; Pester can write test-result and code-coverage files for CI reporting. [11]
-- Add comment-based help (`.SYNOPSIS`, `.PARAMETER`, `.EXAMPLE`) to every exported function. [3][4]
-
-### Security
-- Avoid `Invoke-Expression` on user-supplied input: verify a command is safe before running it, prefer predefined input options, and use the call operator `&` to run commands, which is the safer route. [3][8]
-- Take credentials as a `[PSCredential]` parameter rather than separate `-Username` and `-Password` parameters, and avoid plain-text passwords. [3]
-- Avoid `ConvertTo-SecureString` on plain-text input, and avoid assigning a password to a variable as a string literal (`$Password = 'string'`). [3]
-- Do not initialize variables that hold API keys or credentials in a script, and do not hardcode a `-ComputerName` argument. [3]
-
-### Review checklist
-- [ ] `Invoke-ScriptAnalyzer` was run on the changed files, and each suppression is scoped and has a `Justification`.
-- [ ] Every function is named `Verb-Noun` with an approved verb and a singular noun.
-- [ ] Scripts enable strict mode with a pinned version, and cmdlet calls inside `try`/`catch` use `-ErrorAction Stop`.
-- [ ] Functions use `[CmdletBinding()]`, typed and validated parameters, and no aliases or positional arguments.
-- [ ] Functions that change state declare `SupportsShouldProcess` and call `ShouldProcess`.
-- [ ] No `Invoke-Expression` on user input, no `-Password` parameters and no plain-text passwords.
-- [ ] No empty `catch` blocks, and `Write-Host` is used only for console-only text.
-- [ ] New logic has a Pester test, and the tests pass.
-- [ ] Syntax, cmdlets and file encodings suit every PowerShell version the script claims to support.
-- [ ] Exported functions have comment-based help with parameter documentation and an example.
-
-### Sources
-
-1. https://learn.microsoft.com/en-us/powershell/scripting/developer/cmdlet/approved-verbs-for-windows-powershell-commands
-2. https://learn.microsoft.com/en-us/powershell/utility-modules/psscriptanalyzer/overview
-3. https://learn.microsoft.com/en-us/powershell/utility-modules/psscriptanalyzer/rules-recommendations
-4. https://learn.microsoft.com/en-us/powershell/scripting/learn/ps101/09-functions
-5. https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/set-strictmode
-6. https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_preference_variables
-7. https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_functions_cmdletbindingattribute
-8. https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/invoke-expression
-9. https://learn.microsoft.com/en-us/powershell/utility-modules/psscriptanalyzer/using-scriptanalyzer
-10. https://learn.microsoft.com/en-us/powershell/scripting/whats-new/differences-from-windows-powershell
-11. https://pester.dev/docs/quick-start
-12. https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_character_encoding
-
-Reviewed 2026-11-18.
 
 ## Python
 
-Style follows PEP 8 and PEP 257. Ruff (lint and format) enforces the mechanical parts, mypy checks types, and pytest runs the tests.
+Style follows PEP 8 and PEP 257. Ruff (lint and format) enforces the mechanical parts, mypy checks types, and unittest (standard library) runs the tests: the project spec allows no third-party dependencies.
 
 ### Tooling and formatting
 - Keep tool settings in `pyproject.toml` (or `ruff.toml`); the closest config file to a source file wins. [3]
@@ -151,9 +62,9 @@ Style follows PEP 8 and PEP 257. Ruff (lint and format) enforces the mechanical 
 - Libraries attach only a `NullHandler`; handler and level configuration belongs to the application entry point. [10]
 
 ### Testing
-- Write tests with pytest and plain `assert`; pytest shows the compared values when one fails. [11]
-- Assert exceptions with `with pytest.raises(X, match=...)`, and note it also accepts subclasses of `X`. [11]
-- Compare floats with `pytest.approx` rather than hand-written tolerances. [11]
+- Write tests with `unittest` (standard library) as `unittest.TestCase` methods using its `assert*` methods, which show the compared values when one fails; run them with `python -m unittest discover -s tests`. [11]
+- Assert exceptions with `with self.assertRaises(X)` or `self.assertRaisesRegex(X, pattern)`, and note both also accept subclasses of `X`. [11]
+- Compare floats with `assertAlmostEqual` rather than hand-written tolerances. [11]
 - Name test files `test_*.py` or `*_test.py`, functions `test_*`, and classes `Test*` without an `__init__`. [12]
 - Prefer a `src/` layout, which lets tests run against an installed copy of the package; tests may live in a `tests/` directory outside the application code. [12]
 - Run tests inside the project's virtual environment against an editable or installed copy of the package. [12]
@@ -174,7 +85,7 @@ Style follows PEP 8 and PEP 257. Ruff (lint and format) enforces the mechanical 
 - [ ] Logging uses a module logger with lazy arguments rather than the root logger. [10]
 - [ ] No `pickle` on untrusted data, no `shell=True` with interpolated input, and SQL uses placeholders. [13][14][15]
 - [ ] Public names have docstrings, and `None` is compared with `is`. [1][2]
-- [ ] New behavior has pytest tests, and exception paths use `pytest.raises`. [11]
+- [ ] New behavior has unittest tests, and exception paths use `assertRaises` or `assertRaisesRegex`. [11]
 - [ ] Development-only dependencies land in `[dependency-groups]`, and no virtual environment is committed. [7][8]
 
 ### Sources
@@ -189,7 +100,7 @@ Style follows PEP 8 and PEP 257. Ruff (lint and format) enforces the mechanical 
 8. https://docs.python.org/3/library/venv.html
 9. https://docs.python.org/3/library/pathlib.html
 10. https://docs.python.org/3/howto/logging.html
-11. https://docs.pytest.org/en/stable/how-to/assert.html
+11. https://docs.python.org/3/library/unittest.html
 12. https://docs.pytest.org/en/stable/explanation/goodpractices.html
 13. https://docs.python.org/3/library/subprocess.html
 14. https://docs.python.org/3/library/pickle.html
