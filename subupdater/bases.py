@@ -39,8 +39,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from subupdater import model as m
-from subupdater import savefile, subxml, units
-from subupdater.errors import UsageError
+from subupdater import savefile, subxml, units, validate
+from subupdater.errors import MergeError, UsageError
 from subupdater.state import ROOT_STATE_ATTRIBUTES
 
 BASE_THRESHOLD = 0.98
@@ -361,8 +361,12 @@ def design_fingerprint(model: m.SubModel) -> Counter[object]:
     """Return a comparable summary of a sub's design (IDs and state ignored).
 
     Wires count by identifier plus their ends (each end item's key and pin
-    name), so a rewire-only update changes the fingerprint. Root attributes
-    count too, except the root state (ROOT_STATE_ATTRIBUTES, `name` included).
+    name), so a rewire-only update changes the fingerprint. Each entity also
+    counts its references (`linked`, `contained`, WayPoint links) to design
+    entities, by the target's key, so a link-only update changes it too; pin
+    links are left to the wires, and references to cargo are play state. Root
+    attributes count too, except the root state (ROOT_STATE_ATTRIBUTES, `name`
+    included).
     """
     result: Counter[object] = Counter()
     root = tuple(
@@ -371,7 +375,12 @@ def design_fingerprint(model: m.SubModel) -> Counter[object]:
     result[("root", root)] += 1
     for eid in model.ids_of(m.DESIGN, m.BOX, m.INTERNAL):
         el = model.by_id[eid]
-        result[(m.entity_key(el), units.canonical(el))] += 1
+        refs = sorted(
+            (kind, m.entity_key(model.by_id[ref]))
+            for kind, ref in subxml.iter_refs(el)
+            if kind != "link" and model.is_design(ref)
+        )
+        result[(m.entity_key(el), units.canonical(el), tuple(refs))] += 1
     for eid in model.ids_of(m.WIRE):
         ends = sorted(
             (m.entity_key(model.by_id[item]) if item in model.by_id else ("missing",), pin)
@@ -403,6 +412,10 @@ def _stored_choice(
     except OSError as err:
         return f"skipped stored base {stored}: cannot read it ({err})"
     except UsageError as err:
+        return f"skipped stored base {stored}: {err}"
+    try:
+        validate.check_input_ids("stored base", root)
+    except MergeError as err:
         return f"skipped stored base {stored}: {err}"
     if not _applied_to(stored, camp_model):
         return (
@@ -448,9 +461,10 @@ def choose_base(
 ) -> BaseChoice:
     """Pick the stored base when it fits, otherwise the best snapshot candidate.
 
-    The stored base is trusted: when it reads, parses, its `<entry>.json` holds
-    this campaign's keys hash and it scores at least BASE_THRESHOLD, it wins with
-    no two-way check, and is up to date when its design equals new. A snapshot
+    The stored base is trusted: when it reads, parses, has unique entity IDs, its
+    `<entry>.json` holds this campaign's keys hash and it scores at least
+    BASE_THRESHOLD, it wins with no two-way check, and is up to date when its
+    design equals new. A snapshot with duplicate or missing IDs is skipped. A snapshot
     whose design is identical to new is used only when a two-way merge of the
     campaign against new makes no design changes (then it wins: the campaign is
     already up to date); otherwise it is ignored and reported.
@@ -491,7 +505,8 @@ def choose_base(
         try:
             root = subxml.parse_sub(data)
             digest = hashlib.sha256(subxml.decompress_if_gzip(data)).hexdigest()
-        except (UsageError, OSError, EOFError, zlib.error) as err:
+            validate.check_input_ids("candidate", root)
+        except (UsageError, MergeError, OSError, EOFError, zlib.error) as err:
             notes.append(f"skipped candidate {path}: {err}")
             continue
         if digest in seen:

@@ -16,7 +16,14 @@ from dataclasses import dataclass, field
 from subupdater import leftovers, subxml, units, validate
 from subupdater import model as m
 from subupdater.errors import MergeError
-from subupdater.match import Matching, match, match_internals, match_keyed, match_wires
+from subupdater.match import (
+    MOVE_LIMIT,
+    Matching,
+    match,
+    match_internals,
+    match_keyed,
+    match_wires,
+)
 from subupdater.report import Report
 from subupdater.state import (
     ROOT_STATE_ATTRIBUTES,
@@ -27,9 +34,6 @@ from subupdater.state import (
 )
 
 MAP_TAGS = frozenset({"Structure", "Hull", "Gap", "WayPoint"})
-# A campaign-only item pairs with a new-only one of its identifier as a move only
-# within this distance between rect centres, unless each side has exactly one.
-MOVE_LIMIT = 600.0
 # Below this share of the campaign's map keys found in new, the new sub is
 # taken for a different sub and refused (unless --force).
 SAME_SUB_SHARE = 0.5
@@ -103,28 +107,8 @@ def merge(
     opts = options or MergeOptions()
     for name, root in (("campaign", campaign), ("new", new), ("base", base)):
         if root is not None:
-            _check_input_ids(name, root)
+            validate.check_input_ids(name, root)
     return _Merger(campaign, new, base, opts).run()
-
-
-_ID_TAGS = frozenset({"Item", "Structure", "Hull", "Gap", "WayPoint"})
-
-
-def _check_input_ids(name: str, root: ET.Element) -> None:
-    """Refuse an input whose entities share an ID or lack one (or have ID 0)."""
-    users: dict[int, list[ET.Element]] = {}
-    for el in root:
-        if el.tag in _ID_TAGS:
-            users.setdefault(subxml.entity_id(el), []).append(el)
-    problems = [f"no ID: {m.key_text(el)}" for el in users.get(0, [])] + [
-        f"ID {eid} on " + "; ".join(m.key_text(el) for el in els)
-        for eid, els in users.items()
-        if eid != 0 and len(els) > 1
-    ]
-    if problems:
-        shown = "\n  ".join(problems[:20])
-        more = f"\n  ... and {len(problems) - 20} more" if len(problems) > 20 else ""
-        raise MergeError(f"the {name} sub has duplicate or missing entity IDs:\n  {shown}{more}")
 
 
 class _Merger:
@@ -165,6 +149,9 @@ class _Merger:
         self._warn_count_diffs()
         self._decide_items()
         self._pair_moves()
+        if self.b is not None:
+            # A wire whose ends the designer moved is the same wire in base and new.
+            match_wires(self.b, self.n, self.bn)
         match_wires(self.c, self.n, self.cn)
         match_internals(self.c, self.n, self.cn)
         self._decide_rest()
@@ -303,6 +290,8 @@ class _Merger:
             self.cn.pair(cid, nid)
             bid = self.bc.b_to_a.get(cid) if self.b is not None else None
             if self.b is not None and bid is not None:
+                if bid not in self.bn.a_to_b:
+                    self.bn.pair(bid, nid)  # the designer moved it: base and new agree
                 pair = _Pair(nid, self.b.by_id[bid], self.bn.a_to_b)
             else:
                 pair = _Pair(nid, self._cel(cid), self.cn.a_to_b, base_is_campaign=True)
@@ -435,7 +424,8 @@ class _Merger:
         Three-way compares the base unit with the new one (a box not in base
         counts as unchanged); two-way compares the campaign unit with the new
         one. Same layout: the campaign unit stays (IDs, memory) and each
-        component item merges with its counterpart by `<Component>` order.
+        component item merges with its counterpart by `<Component>` id when
+        every component on both sides has a unique one, else by Component order.
         Different layout: the unit is replaced from new.
         """
         boxes = [
@@ -479,6 +469,8 @@ class _Merger:
         b_items: list[int | None] = []
         if self.b is not None and bid is not None:
             b_items = units.component_items(self.b, bid)
+            b_items = _by_component_id(self.b, bid, b_items, units.component_ids(self.n, nid))
+        c_items = _by_component_id(self.c, cid, c_items, units.component_ids(self.n, nid))
         for i, (c_item, n_item) in enumerate(zip(c_items, n_items, strict=True)):
             if c_item is None or n_item is None:
                 continue
@@ -921,6 +913,30 @@ class _Merger:
                 )
         out.attrib.clear()
         out.attrib.update(attrs)
+
+
+def _by_component_id(
+    model: m.SubModel, box_id: int, items: list[int | None], new_ids: list[str] | None
+) -> list[int | None]:
+    """Reorder a box's component items to follow new's `<Component>` ids.
+
+    Used when both boxes give every component a unique id and the ids are the
+    same set; otherwise the items stay in Component order.
+
+    Args:
+        model: The sub holding the box.
+        box_id: The box item's ID.
+        items: Its component items in Component order (`units.component_items`).
+        new_ids: New's component ids in Component order, or None.
+
+    Returns:
+        The items, one per new component.
+    """
+    own_ids = units.component_ids(model, box_id)
+    if new_ids is None or own_ids is None or set(own_ids) != set(new_ids):
+        return items
+    by_id = dict(zip(own_ids, items, strict=True))
+    return [by_id[i] for i in new_ids]
 
 
 def _upgraded_attributes(entity: ET.Element) -> set[tuple[str, str]]:

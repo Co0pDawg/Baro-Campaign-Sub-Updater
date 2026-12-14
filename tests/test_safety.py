@@ -362,12 +362,13 @@ class TestApplySafety(_TempDirTest):
         self.assertFalse(self.lock.exists())
 
     def test_out_write_failure_after_apply_says_the_save_was_updated(self) -> None:
-        blocker = self.dir / "blocker"
-        blocker.write_bytes(b"a file, not a folder")
-        code, _, err = self.apply("--out", str(blocker / "copy.save"))
+        # A folder under a file is refused up front now, so fail the write itself.
+        copy = self.dir / "copy.save"
+        with mock.patch.object(Path, "write_bytes", side_effect=PermissionError("held")):
+            code, _, err = self.apply("--out", str(copy))
         self.assertEqual(code, 1)
         (backup,) = self.dir.glob("Run.before-sub-update-*.save")
-        self.assertIn(f"the save was updated (backup: {backup}) but {blocker / 'copy.save'}", err)
+        self.assertIn(f"the save was updated (backup: {backup}) but {copy} could not be", err)
         self.assertNotEqual(self.save.read_bytes(), self.original)
         self.assertNotIn("Traceback", err)
 

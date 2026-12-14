@@ -73,19 +73,49 @@ def component_items(model: m.SubModel, box_id: int) -> list[int | None]:
     slots = containers[0] if containers else []
     result: list[int | None] = []
     for comp in box.findall("Component") if box is not None else []:
-        value = comp.get("backingitemid", "")
-        try:
-            slot, stack = (int(part) for part in value.split(","))
-        except ValueError as err:
-            raise MergeError(
-                f"circuit box {m.key_text(model.by_id[box_id])}: component {comp.get('id')!r} "
-                f"has a malformed backingitemid {value!r} (expected 'slot,stack')"
-            ) from err
+        slot, stack = backing_slot(model.by_id[box_id], comp)
         if 0 <= slot < len(slots) and 0 <= stack < len(slots[slot]):
             result.append(slots[slot][stack])
         else:
             result.append(None)
     return result
+
+
+def component_ids(model: m.SubModel, box_id: int) -> list[str] | None:
+    """Return each `<Component>`'s `id`, in Component order, when every one has a unique id.
+
+    Args:
+        model: The sub holding the box.
+        box_id: The box item's ID.
+
+    Returns:
+        The ids, or None when a Component lacks one or two share one.
+    """
+    box = model.by_id[box_id].find("CircuitBox")
+    ids = [comp.get("id") for comp in box.findall("Component")] if box is not None else []
+    found = [i for i in ids if i]
+    return found if len(found) == len(ids) == len(set(found)) else None
+
+
+def backing_slot(box_item: ET.Element, comp: ET.Element) -> tuple[int, int]:
+    """Return a `<Component>`'s `backingitemid` as (slot, stack).
+
+    Args:
+        box_item: The circuit box Item (named in the error).
+        comp: The `<Component>` element.
+
+    Raises:
+        MergeError: The value is not two integers.
+    """
+    value = comp.get("backingitemid", "")
+    try:
+        slot, stack = (int(part) for part in value.split(","))
+    except ValueError as err:
+        raise MergeError(
+            f"circuit box {m.key_text(box_item)}: component {comp.get('id')!r} "
+            f"has a malformed backingitemid {value!r} (expected 'slot,stack')"
+        ) from err
+    return slot, stack
 
 
 def layout_signature(model: m.SubModel, box_id: int) -> Canon:

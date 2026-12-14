@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+import math
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from subupdater import model as m
+from subupdater import subxml
 
 WireKey = tuple[str, frozenset[tuple[int, str]]]
+# A campaign-only item pairs with a new-only one of its identifier as a move only
+# within this distance between rect centres, unless each side has exactly one.
+# A resized purchased swap pairs with its design item only within it.
+MOVE_LIMIT = 600.0
 
 
 @dataclass
@@ -28,7 +34,8 @@ def match(a: m.SubModel, b: m.SubModel) -> Matching:
     """Match the design entities of two subs.
 
     Non-wire entities pair by content key (duplicates in document order; an
-    item swapped in one sub also tries its pre-swap identifiers). Wires pair by
+    item swapped in one sub also tries its pre-swap identifiers, and then, when
+    the swap resized it, the nearest item of its original identifier). Wires pair by
     (identifier, their end items and pins). Box internals pair with their box
     when both boxes list the same identifiers in the same order.
 
@@ -79,6 +86,8 @@ def _match_keyed(a: m.SubModel, b: m.SubModel, result: Matching) -> None:
             result.count_diffs.append((" ".join(key), 0, len(b_ids)))
     _match_swaps(a, a_groups, b_groups, result, a_side=True)
     _match_swaps(b, b_groups, a_groups, result, a_side=False)
+    _match_resized_swaps(a, b, result, a_side=True)
+    _match_resized_swaps(b, a, result, a_side=False)
 
 
 def _match_swaps(
@@ -106,6 +115,48 @@ def _match_swaps(
                     break
 
 
+def _match_resized_swaps(src: m.SubModel, dst: m.SubModel, result: Matching, a_side: bool) -> None:
+    """Pair a swapped Item left unpaired with the nearest free Item of its original identifier.
+
+    A swap between prefabs of different sizes moves the item's rect (decompiled
+    Barotrauma.Item: `Load` and `Replace` take the new prefab's size and shift
+    by the two prefabs' swap origins), so its key matches nothing. The original
+    is the first `<PreviousSwapState>`. It pairs only when that is unambiguous:
+    one candidate is nearest (no tie), within MOVE_LIMIT, and no other swapped
+    item has the same nearest one.
+    """
+    src_done = result.a_to_b if a_side else result.b_to_a
+    dst_done = result.b_to_a if a_side else result.a_to_b
+    free = [
+        d for d in dst.ids_of(m.DESIGN, m.BOX) if d not in dst_done and dst.by_id[d].tag == "Item"
+    ]
+    wanted: dict[int, int] = {}
+    for sid in src.ids_of(m.DESIGN, m.BOX):
+        el = src.by_id[sid]
+        original = m.swap_identifiers(el)[:1]
+        pos = subxml.centre_of(el)
+        if sid in src_done or el.tag != "Item" or not original or pos is None:
+            continue
+        near: list[tuple[float, int]] = []
+        for did in free:
+            other = dst.by_id[did]
+            other_pos = subxml.centre_of(other)
+            if other.get("identifier") == original[0] and other_pos is not None:
+                dist = math.dist(pos, other_pos)
+                if dist <= MOVE_LIMIT:
+                    near.append((dist, did))
+        near.sort()
+        if near and (len(near) == 1 or near[1][0] > near[0][0]):
+            wanted[sid] = near[0][1]
+    claims = Counter(wanted.values())
+    for sid, did in wanted.items():
+        if claims[did] == 1:
+            if a_side:
+                result.pair(sid, did)
+            else:
+                result.pair(did, sid)
+
+
 def wire_key(model: m.SubModel, wire_id: int, item_map: dict[int, int] | None) -> WireKey | None:
     """Return a wire's key, or None when an end item is unmatched.
 
@@ -130,18 +181,24 @@ def wire_key(model: m.SubModel, wire_id: int, item_map: dict[int, int] | None) -
 
 
 def match_wires(a: m.SubModel, b: m.SubModel, result: Matching) -> None:
-    """Pair wires whose identifier and end items (as already paired) agree."""
+    """Pair wires whose identifier and end items (as already paired) agree.
+
+    Wires already paired are left as they are, so this can run again after more
+    items are paired.
+    """
     item_map = dict(result.a_to_b)
     b_items = set(result.b_to_a)
     b_groups: dict[WireKey, list[int]] = defaultdict(list)
     for wid in b.ids_of(m.WIRE):
+        if wid in result.b_to_a:
+            continue
         if all(item in b_items for item, _ in b.wire_ends.get(wid, [])):
             key = wire_key(b, wid, None)
             if key is not None:
                 b_groups[key].append(wid)
     for wid in a.ids_of(m.WIRE):
         key = wire_key(a, wid, item_map)
-        if key is None:
+        if key is None or wid in result.a_to_b:
             continue
         free = b_groups.get(key)
         if free:

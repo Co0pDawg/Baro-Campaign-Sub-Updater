@@ -6,7 +6,6 @@ import argparse
 import dataclasses
 import gzip
 import io
-import os
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -162,23 +161,52 @@ def _pick_entry(entries: Sequence[container.SaveEntry], wanted: str | None) -> c
     raise UsageError(f"no sub entry named {wanted!r}")
 
 
-def _same_file(a: Path, b: Path) -> bool:
-    try:
-        if os.path.samefile(a, b):
-            return True
-    except OSError:
-        pass  # one of them does not exist yet: compare the paths
-    return os.path.normcase(a.resolve()) == os.path.normcase(b.resolve())
+def _check_paths(
+    inputs: dict[str, Path | None],
+    outputs: dict[str, Path | None],
+    backups_of: Path | None = None,
+) -> None:
+    """Refuse unusable output paths, before anything is read.
 
-
-def _check_paths(inputs: dict[str, Path | None], outputs: dict[str, Path | None]) -> None:
-    """Refuse an output path that is an input or another output (before anything is read)."""
+    An output may not be an input or another output, nor sit under a file
+    instead of a folder. With `backups_of` (the save, under `--apply`), an
+    output may not be one of its backups: named like one beside it, or the
+    same file as an existing one.
+    """
     given_in = [(label, path) for label, path in inputs.items() if path is not None]
     given_out = [(label, path) for label, path in outputs.items() if path is not None]
     for n, (label, path) in enumerate(given_out):
         for other, other_path in given_in + given_out[:n]:
-            if _same_file(path, other_path):
+            if savefile.same_file(path, other_path):
                 raise UsageError(f"{label} {path} is the same file as {other}; pick another path")
+        _check_folder(label, path)
+        if backups_of is not None and _is_backup(path, backups_of):
+            raise UsageError(
+                f"{label} {path} is a backup of the save, which --apply must keep; "
+                "pick another path"
+            )
+
+
+def _check_folder(label: str, path: Path) -> None:
+    """Refuse an output whose nearest existing ancestor folder is not a folder."""
+    folder = path.parent
+    while not folder.exists() and folder.parent != folder:
+        folder = folder.parent
+    if folder.exists() and not folder.is_dir():
+        raise UsageError(f"cannot write {label} {path}: {folder} is a file, not a folder")
+
+
+def _is_backup(path: Path, save: Path) -> bool:
+    """Return True when `path` is named like a backup of `save` beside it, or is one."""
+    if savefile.same_file(path.parent, save.parent) and savefile.is_backup_name(path.name, save):
+        return True
+    if not path.is_file():
+        return False
+    try:
+        olds = [p for p in save.parent.iterdir() if savefile.is_backup_name(p.name, save)]
+    except OSError:
+        return False
+    return any(savefile.same_file(path, old) for old in olds)
 
 
 def _base_path(args: argparse.Namespace) -> Path | None:
@@ -240,8 +268,11 @@ def _emit_report(result: MergeResult, path: Path | None) -> None:
     text = result.report.render()
     print(text, end="")
     if path is not None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        except OSError as err:
+            raise UsageError(f"cannot write --report {path}: {err}") from err
 
 
 def _write_out(out: Path, data: bytes, applied_backup: Path | None) -> None:
@@ -254,7 +285,7 @@ def _write_out(out: Path, data: bytes, applied_backup: Path | None) -> None:
                 f"the save was updated (backup: {applied_backup}) but {out} could not be "
                 f"written: {err}"
             ) from err
-        raise MergeError(f"could not write {out}: {err}") from err
+        raise UsageError(f"cannot write --out {out}: {err}") from err
     print(f"wrote {out}")
 
 
@@ -266,6 +297,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
     _check_paths(
         {"the save": save, "--new": args.new, "--base": _base_path(args)},
         {"--out": out, "--report": args.report},
+        save if args.apply else None,
     )
     raw = _read(save)
     original_hash = savefile.sha256_of(raw)
@@ -291,7 +323,9 @@ def _cmd_update(args: argparse.Namespace) -> int:
         stored_base = savefile.StoredBase(
             entry.name, new_bytes, keys, before if before != after else "", after
         )
-        backup = savefile.apply(save, original_hash, new_raw, args.assume_closed, stored_base)
+        backup = savefile.apply(
+            save, original_hash, new_raw, args.assume_closed, stored_base, keep_clear=out
+        )
         base_file = savefile.stored_base_path(save, entry.name)
         print(f"updated {save} (backup: {backup}); stored the new design as base: {base_file}")
     if out is not None:

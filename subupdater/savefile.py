@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from subupdater.container import check_entry_name
-from subupdater.errors import MergeError
+from subupdater.errors import MergeError, UsageError
 
 _TIMEOUT_SECONDS = 15
 MAX_PRE_UPDATE_FINGERPRINTS = 20
@@ -121,6 +121,23 @@ def backup_path(save: Path, now: datetime.datetime | None = None) -> Path:
     return save.with_name(f"{save.stem}.before-sub-update-{stamp}.save")
 
 
+def is_backup_name(name: str, save: Path) -> bool:
+    """Return True when a file name has the form of a backup of `save` (`backup_path`)."""
+    name = os.path.normcase(name)
+    prefix = os.path.normcase(f"{save.stem}.before-sub-update-")
+    return name.startswith(prefix) and name.endswith(os.path.normcase(".save"))
+
+
+def same_file(a: Path, b: Path) -> bool:
+    """Return True when two paths name the same file (a hard link counts), existing or not."""
+    try:
+        if os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass  # one of them does not exist yet: compare the paths
+    return os.path.normcase(a.resolve()) == os.path.normcase(b.resolve())
+
+
 def lock_path(save: Path) -> Path:
     """Return the lock file held while `--apply` replaces a save."""
     return save.with_name(f"{save.stem}.subupdater.lock")
@@ -172,6 +189,7 @@ def apply(
     new_bytes: bytes,
     assume_closed: bool = False,
     base: StoredBase | None = None,
+    keep_clear: Path | None = None,
 ) -> Path:
     """Replace a save with new bytes, safely, and store the next base.
 
@@ -187,6 +205,8 @@ def apply(
         new_bytes: The new save bytes.
         assume_closed: Go ahead when it cannot be told whether the game runs.
         base: The design to store as the next base, or None.
+        keep_clear: A path the caller writes next (`--out`), which must not be
+            the backup.
 
     Returns:
         The backup's path.
@@ -197,6 +217,7 @@ def apply(
             game holding the file), or the write could not be confirmed. Once the
             save is replaced, a failure to store the base says the save was
             updated.
+        UsageError: `keep_clear` is the backup just made (the save is unchanged).
     """
     running = game_running()
     if running:
@@ -216,18 +237,27 @@ def apply(
     except OSError as err:
         raise MergeError(f"could not create the lock file {lock}: {err}; nothing written") from err
     try:
-        return _apply_locked(save, original_hash, new_bytes, base)
+        return _apply_locked(save, original_hash, new_bytes, base, keep_clear)
     finally:
         lock.unlink(missing_ok=True)
 
 
 def _apply_locked(
-    save: Path, original_hash: str, new_bytes: bytes, base: StoredBase | None
+    save: Path,
+    original_hash: str,
+    new_bytes: bytes,
+    base: StoredBase | None,
+    keep_clear: Path | None,
 ) -> Path:
     try:
         saved = backup(save)
     except OSError as err:
         raise MergeError(f"could not back up {save}: {err}; nothing written") from err
+    if keep_clear is not None and same_file(keep_clear, saved):
+        raise UsageError(
+            f"--out {keep_clear} is the backup {saved}, which must be kept; the save is "
+            "unchanged, pick another --out"
+        )
     staged: list[tuple[Path, Path]] = []  # (temp file, target)
     made_dir: Path | None = None
     try:

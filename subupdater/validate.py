@@ -6,8 +6,37 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 
 from subupdater import model as m
-from subupdater import subxml
+from subupdater import subxml, units
 from subupdater.errors import MergeError
+
+_ID_TAGS = frozenset({"Item", "Structure", "Hull", "Gap", "WayPoint"})
+
+
+def check_input_ids(name: str, root: ET.Element) -> None:
+    """Refuse an input whose entities share an ID or lack one (or have ID 0).
+
+    Run on the raw root: `SubModel.build` keeps one element per ID.
+
+    Args:
+        name: The input's name for the message ("campaign", "new", "base").
+        root: The input sub root.
+
+    Raises:
+        MergeError: Two entities share an ID, or one has none (or 0).
+    """
+    users: dict[int, list[ET.Element]] = {}
+    for el in root:
+        if el.tag in _ID_TAGS:
+            users.setdefault(subxml.entity_id(el), []).append(el)
+    problems = [f"no ID: {m.key_text(el)}" for el in users.get(0, [])] + [
+        f"ID {eid} on " + "; ".join(m.key_text(el) for el in els)
+        for eid, els in users.items()
+        if eid != 0 and len(els) > 1
+    ]
+    if problems:
+        shown = "\n  ".join(problems[:20])
+        more = f"\n  ... and {len(problems) - 20} more" if len(problems) > 20 else ""
+        raise MergeError(f"the {name} sub has duplicate or missing entity IDs:\n  {shown}{more}")
 
 
 def check_ids_and_refs(root: ET.Element) -> list[str]:
@@ -72,18 +101,40 @@ def check_conservation(
 
 
 def check_wires(root: ET.Element) -> list[str]:
-    """Check each wire is named by at most 2 pin links and each link's target exists."""
+    """Check each wire is named by at most 2 pin links and each link's target is a wire item.
+
+    A wire item is an Item with a `<Wire>` child.
+    """
     errors: list[str] = []
-    ids = {subxml.entity_id(el) for el in subxml.entities(root)}
+    by_id = {subxml.entity_id(el): el for el in subxml.entities(root)}
     named: Counter[int] = Counter()
     for el in subxml.entities(root):
         for pin in subxml.pins(el):
             for link in pin.findall("link"):
                 wid = subxml.to_int(link.get("w"))
                 named[wid] += 1
-                if wid not in ids:
-                    errors.append(f"{m.key_text(el)} pin {pin.get('name')}: wire {wid} missing")
+                target = by_id.get(wid)
+                where = f"{m.key_text(el)} pin {pin.get('name')}"
+                if target is None:
+                    errors.append(f"{where}: wire {wid} missing")
+                elif target.tag != "Item" or target.find("Wire") is None:
+                    errors.append(
+                        f"{where}: link target {wid} ({m.key_text(target)}) is not a wire"
+                    )
     errors.extend(f"wire {w} is linked by {n} pins" for w, n in named.items() if n > 2)
+    return errors
+
+
+def check_circuit_box_backing(root: ET.Element) -> list[str]:
+    """Check every CircuitBox `<Component>`'s `backingitemid` is two integers."""
+    errors: list[str] = []
+    for el in subxml.entities(root):
+        for box in el.findall("CircuitBox"):
+            for comp in box.findall("Component"):
+                try:
+                    units.backing_slot(el, comp)
+                except MergeError as err:
+                    errors.append(str(err))
     return errors
 
 
@@ -117,6 +168,7 @@ def validate(root: ET.Element, campaign: m.SubModel, crate_ids: frozenset[int]) 
     errors += check_containers(root)
     errors += check_conservation(root, campaign, crate_ids)
     errors += check_wires(root)
+    errors += check_circuit_box_backing(root)
     errors += check_circuit_box_order(root)
     reparsed = ET.fromstring(subxml.serialize_sub(root))
     errors += [f"after round trip: {e}" for e in check_ids_and_refs(reparsed)]
