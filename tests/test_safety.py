@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import gzip
 import json
@@ -9,6 +10,8 @@ import os
 import struct
 import subprocess
 import unittest
+import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +22,8 @@ from tests import fixtures as f
 from tests.test_cli import GAMESESSION, _TempDirTest, run_cli
 from tests.test_merge import campaign
 
+PUMP = f.fixed(9, "pump", "300,90,20,20")
+LAMP = "100,140,10,10"
 _GOOD = gzip.compress(b"<Submarine name='x' />" * 20)
 BAD_GZIP = {
     "truncated (EOFError)": _GOOD[:-12],
@@ -202,8 +207,8 @@ class TestPathChecks(_TempDirTest):
         alias = self.dir / "alias.save"
         try:
             os.link(self.save, alias)
-        except OSError as err:
-            self.skipTest(f"no hard links here: {err}")
+        except OSError as link_err:
+            self.skipTest(f"no hard links here: {link_err}")
         code, _, err = run_cli(
             "update",
             str(self.save),
@@ -301,6 +306,27 @@ class TestApplySafety(_TempDirTest):
         self.assertIn("changed since it was read", err)
         self.assertFalse(self.lock.exists())
 
+    def test_refused_when_another_entry_would_change(self) -> None:
+        real = container.replace_entry
+
+        def also_alter_gamesession(
+            entries: list[container.SaveEntry], name: str, data: bytes
+        ) -> list[container.SaveEntry]:
+            return [
+                dataclasses.replace(e, data=e.data + b" ") if e.name == "gamesession.xml" else e
+                for e in real(entries, name, data)
+            ]
+
+        out = self.dir / "out.save"
+        with mock.patch.object(container, "replace_entry", side_effect=also_alter_gamesession):
+            code, _, err = self.apply("--out", str(out))
+        self.assertEqual(code, 1)
+        self.assertIn("entry 'gamesession.xml' would change; refusing to write", err)
+        self.assertEqual(self.save.read_bytes(), self.original)
+        self.assertFalse(out.exists())
+        self.assertEqual(list(self.dir.glob("Run.before-sub-update-*")), [])
+        self.assertFalse(self.base_dir.exists())
+
     def test_base_store_failure_after_the_save_is_replaced(self) -> None:
         real_replace = os.replace
 
@@ -309,7 +335,7 @@ class TestApplySafety(_TempDirTest):
                 raise PermissionError("base folder is read-only")
             real_replace(src, dst)  # type: ignore[arg-type]
 
-        with mock.patch.object(savefile.os, "replace", side_effect=replace):
+        with mock.patch("subupdater.savefile.os.replace", side_effect=replace):
             code, _, err = self.apply()
         self.assertEqual(code, 1)
         (backup,) = self.dir.glob("Run.before-sub-update-*.save")
@@ -363,9 +389,8 @@ class TestStoredBaseValidity(_TempDirTest):
         self.save.write_bytes(f.make_save([("Test Sub.sub", f.gz_sub(campaign()))]))
         self.original = self.save.read_bytes()
         # The pump changes the layout: the keys hash covers layout, not settings.
-        pump = f.fixed(9, "pump", "300,90,20,20")
         self.new = self.dir / "new.sub"
-        self.new.write_bytes(f.gz_sub(f.sub(*f.design(0, capacity="200", extra=[pump]))))
+        self.new.write_bytes(f.gz_sub(f.sub(*f.design(0, capacity="200", extra=[PUMP]))))
         self.stored = self.dir / "Run.subupdater" / "Test Sub.sub"
 
     def update(self, *extra: str) -> tuple[int, str, str]:
@@ -382,7 +407,7 @@ class TestStoredBaseValidity(_TempDirTest):
         self.assertEqual(code, 0, err)
         self.assertIn(
             f"skipped stored base {self.stored}: the campaign no longer matches what was applied "
-            "(save restored or replaced?)",
+            "(save restored or replaced, or its layout changed)",
             out,
         )
         self.assertNotIn("already up to date", out)
@@ -403,19 +428,117 @@ class TestStoredBaseValidity(_TempDirTest):
         self.assertIn(f"skipped stored base {self.stored}: the campaign no longer", out)
         self.assertIn("Capacity: '100' -> '200'", out)
 
+    def meta(self) -> dict[str, object]:
+        path = savefile.stored_meta_path(self.stored)
+        return json.loads(path.read_text(encoding="utf-8"))  # type: ignore[no-any-return]
+
+    def campaign_print(self) -> str:
+        return bases.fingerprint_hash(m.SubModel.build(subxml.parse_sub(sub_entry(self.save))))
+
+    def edit_campaign(self, change: Callable[[ET.Element], None]) -> None:
+        """Change the save's sub the way the game would (the player's play since)."""
+        entries = container.read_save(self.save.read_bytes())
+        root = subxml.parse_sub(sub_entry(self.save))
+        change(root)
+        data = gzip.compress(subxml.serialize_sub(root), mtime=0)
+        self.save.write_bytes(
+            container.write_save(container.replace_entry(entries, "Test Sub.sub", data))
+        )
+
     def test_no_design_change_stores_no_pre_update_fingerprint(self) -> None:
         self.new.write_bytes(f.gz_sub(campaign()))
         self.assertEqual(self.update("--base", "none", "--apply")[0], 0)
-        meta = json.loads(savefile.stored_meta_path(self.stored).read_text(encoding="utf-8"))
-        self.assertNotIn("pre_update_fingerprint_sha256", meta)
+        self.assertEqual(self.meta()["pre_update_fingerprints"], [])
+        self.assertNotIn("pre_update_fingerprint_sha256", self.meta())
         code, out, err = self.update()
         self.assertEqual(code, 0, err)
         self.assertIn("(stored base, score", out)
 
+    def test_restore_after_a_no_op_rerun_is_caught(self) -> None:
+        self.new.write_bytes(f.gz_sub(f.sub(*f.design(0, capacity="200"))))
+        before = self.campaign_print()
+        self.assertEqual(self.update("--base", "none", "--apply")[0], 0)
+        self.assertEqual(self.meta()["pre_update_fingerprints"], [before])
+        code, out, err = self.update("--apply")  # the same design again: changes nothing
+        self.assertEqual(code, 0, err)
+        self.assertIn("already up to date", out)
+        self.assertEqual(self.meta()["pre_update_fingerprints"], [before])
+        self.save.write_bytes(self.original)  # the player restores the first backup
+        code, out, err = self.update()
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"skipped stored base {self.stored}: the campaign no longer matches", out)
+        self.assertNotIn("already up to date", out)
+        self.assertIn("Capacity: '100' -> '200'", out)
+
+    def test_fingerprints_kept_newest_20(self) -> None:
+        self.assertEqual(self.update("--base", "none", "--apply")[0], 0)
+        meta = self.meta()
+        meta["pre_update_fingerprints"] = [f"old{n}" for n in range(20)]
+        savefile.stored_meta_path(self.stored).write_text(json.dumps(meta), encoding="utf-8")
+        before = self.campaign_print()
+        self.new.write_bytes(f.gz_sub(f.sub(*f.design(0, capacity="300", extra=[PUMP]))))
+        code, _, err = self.update("--apply")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            self.meta()["pre_update_fingerprints"], [f"old{n}" for n in range(1, 20)] + [before]
+        )
+
+    def test_old_single_fingerprint_is_read_and_carried_over(self) -> None:
+        self.assertEqual(self.update("--base", "none", "--apply")[0], 0)
+        meta_path = savefile.stored_meta_path(self.stored)
+        keys = self.meta()["campaign_keys_sha256"]
+        old = {"campaign_keys_sha256": keys, "pre_update_fingerprint_sha256": self.campaign_print()}
+        meta_path.write_text(json.dumps(old), encoding="utf-8")
+        code, out, err = self.update()
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"skipped stored base {self.stored}: the campaign no longer matches", out)
+        old["pre_update_fingerprint_sha256"] = "earlier"
+        meta_path.write_text(json.dumps(old), encoding="utf-8")
+        before = self.campaign_print()
+        self.new.write_bytes(f.gz_sub(f.sub(*f.design(0, capacity="300", extra=[PUMP]))))
+        self.assertEqual(self.update("--apply")[0], 0)
+        self.assertEqual(self.meta()["pre_update_fingerprints"], ["earlier", before])
+        self.assertNotIn("pre_update_fingerprint_sha256", self.meta())
+
+    def test_purchased_swap_keeps_the_stored_base(self) -> None:
+        self.assertEqual(self.update("--base", "none", "--apply")[0], 0)
+
+        def play(root: ET.Element) -> None:
+            f.one(root, "battery").find("PowerContainer").set("Capacity", "999")  # type: ignore[union-attr]
+            pump = f.one(root, "pump")
+            pump.set("identifier", "bigpump")  # bought a swap, as the game saves it
+            ET.SubElement(pump, "PreviousSwapState", identifier="pump")
+
+        self.edit_campaign(play)
+        code, out, err = self.update()
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"{self.stored} (stored base, score 1.0000)", out)
+        self.assertNotIn("skipped stored base", out)
+        self.assertNotIn("Capacity: '999'", out)
+        updated = subxml.parse_sub(sub_entry(self.dir / "Run.updated.save"))
+        battery = f.one(updated, "battery").find("PowerContainer")
+        self.assertEqual(battery.get("Capacity") if battery is not None else None, "999")
+        self.assertEqual(len(f.by_ident(updated, "bigpump")), 1)
+
+    def test_replaced_save_with_another_layout_is_skipped_by_keys(self) -> None:
+        self.assertEqual(self.update("--base", "none", "--apply")[0], 0)
+        other = campaign(extra=[f.fixed(300, "pump", "300,90,20,20"), f.fixed(301, "lamp", LAMP)])
+        self.save.write_bytes(f.make_save([("Test Sub.sub", f.gz_sub(other))]))
+        prints = self.meta()["pre_update_fingerprints"]
+        self.assertIsInstance(prints, list)
+        self.assertNotIn(self.campaign_print(), prints if isinstance(prints, list) else [])
+        code, out, err = self.update()
+        self.assertEqual(code, 0, err)
+        self.assertIn(
+            f"skipped stored base {self.stored}: the campaign no longer matches what was applied",
+            out,
+        )
+
     def test_missing_or_unreadable_meta_is_no_match(self) -> None:
         self.assertEqual(self.update("--base", "none", "--apply")[0], 0)
         meta = savefile.stored_meta_path(self.stored)
-        for label, content in (("missing", None), ("not JSON", "{oops"), ("no hash", "{}")):
+        cases = (("missing", None), ("not JSON", "{oops"), ("no hash", "{}"), ("a list", "[1, 2]"))
+        for label, content in cases:
             with self.subTest(label):
                 if content is None:
                     meta.unlink(missing_ok=True)
@@ -424,6 +547,10 @@ class TestStoredBaseValidity(_TempDirTest):
                 code, out, err = self.update()
                 self.assertEqual(code, 0, err)
                 self.assertIn(f"skipped stored base {self.stored}: the campaign no longer", out)
+        meta.write_text("[1, 2]", encoding="utf-8")
+        code, _, err = self.update("--apply")  # a bad old meta never fails --apply
+        self.assertEqual(code, 0, err)
+        self.assertIsInstance(self.meta()["pre_update_fingerprints"], list)
 
     def test_unreadable_stored_base_falls_through(self) -> None:
         self.stored.parent.mkdir()
@@ -469,8 +596,9 @@ class TestSnapshotCache(_TempDirTest):
         records = sorted(self.index().values(), key=lambda r: str(r["seq"]))
         self.assertEqual([r["seq"] for r in records], [1, 2])
         for record in records:
+            self.assertTrue(str(record["time"]).endswith("+00:00"), record)  # stored in UTC
             parsed = datetime.datetime.fromisoformat(str(record["time"]))
-            self.assertIsNotNone(parsed.tzinfo)
+            self.assertEqual(parsed.utcoffset(), datetime.timedelta(0))
             self.assertEqual(parsed.microsecond, 0)
         self.assertEqual(list(bases.snapshot_dir(self.data_dir).glob(".*.tmp")), [])
 
@@ -502,6 +630,47 @@ class TestSnapshotCache(_TempDirTest):
                 self.assertEqual((record["source"], record["sub_name"]), ("rebuilt", "Test Sub"))
                 self.assertEqual(record["mod_name"], "Test Mod")  # filled in again by the run
                 self.assertIn("time", record)
+
+    def test_rebuild_skips_unparsable_cached_subs(self) -> None:
+        self.install("1", f.sub(*f.design(500)))
+        self.snapshot()
+        cache = bases.snapshot_dir(self.data_dir)
+        (blob,) = cache.glob("*.sub")
+        (cache / "junk.sub").write_bytes(b"not a submarine")
+        (cache / "index.json").write_text("{broken", encoding="utf-8")
+        out = self.snapshot()
+        self.assertIn("rebuilt it from 1 cached sub(s)", out)
+        self.assertEqual(list(self.index()), [blob.stem])
+
+    def test_rebuilt_index_follows_file_mtime(self) -> None:
+        cache = bases.snapshot_dir(self.data_dir)
+        cache.mkdir(parents=True)
+        # Digest order (aaa, bbb) is the reverse of mtime order (bbb older).
+        for name, mtime in (("aaa", 1_700_000_000), ("bbb", 1_600_000_000)):
+            path = cache / f"{name}.sub"
+            path.write_bytes(f.gz_sub(f.sub(*f.design(500))))
+            os.utime(path, (mtime, mtime))
+        (cache / "index.json").write_text("[]", encoding="utf-8")
+        index, notes = bases.load_index(cache)
+        self.assertIn("rebuilt it from 2 cached sub(s)", notes[0])
+        self.assertEqual((index["bbb"]["seq"], index["aaa"]["seq"]), (1, 2))
+        self.assertEqual(index["bbb"]["time"], "2020-09-13T12:26:40+00:00")
+        paths, _ = bases.snapshot_candidates(self.data_dir, "Test Sub")
+        self.assertEqual([p.stem for p in paths], ["bbb", "aaa"])
+
+    def test_times_compare_as_instants_across_an_offset_change(self) -> None:
+        cache = bases.snapshot_dir(self.data_dir)
+        cache.mkdir(parents=True)
+        # Old local-time records across a daylight-saving change: as text, "late" sorts first.
+        index = {
+            "early": {"sub_name": "Test Sub", "time": "2026-11-01T01:30:00-04:00", "seq": 2},
+            "late": {"sub_name": "Test Sub", "time": "2026-11-01T01:15:00-05:00", "seq": 1},
+            "utc": {"sub_name": "Test Sub", "time": "2026-11-01T06:00:00+00:00", "seq": 3},
+            "bad": {"sub_name": "Test Sub", "time": "soon", "seq": 4},  # unreadable: first
+        }
+        (cache / "index.json").write_text(json.dumps(index), encoding="utf-8")
+        paths, _ = bases.snapshot_candidates(self.data_dir, "Test Sub")
+        self.assertEqual([p.stem for p in paths], ["bad", "early", "utc", "late"])
 
     def test_update_reports_a_rebuilt_index(self) -> None:
         self.install("1", f.sub(*f.design(500)))
@@ -535,13 +704,14 @@ class TestSnapshotCache(_TempDirTest):
     def test_candidates_sort_oldest_first(self) -> None:
         cache = bases.snapshot_dir(self.data_dir)
         cache.mkdir(parents=True)
-        same_time = "2026-01-01T10:00:00+00:00"
+        # The bare dates are local midnight, so the times are a day away in any time zone.
+        same_time = "2026-01-02T10:00:00+00:00"
         index = {
             "d1": {"sub_name": "Test Sub", "time": same_time, "seq": 7},
             "d2": {"sub_name": "Test Sub", "time": same_time, "seq": 3},
             "d3": {"sub_name": "Test Sub", "date": "2026-01-01"},  # old record: start of its day
             "d0": {"sub_name": "Test Sub", "date": "2026-01-01"},
-            "d4": {"sub_name": "Test Sub", "time": "2025-12-31T23:00:00+00:00", "seq": 9},
+            "d4": {"sub_name": "Test Sub", "time": "2025-12-30T23:00:00+00:00", "seq": 9},
             "d5": {"sub_name": "Other", "time": "2020-01-01T00:00:00+00:00", "seq": 1},
         }
         (cache / "index.json").write_text(json.dumps(index), encoding="utf-8")
@@ -602,7 +772,7 @@ class TestGameRunningPlatforms(unittest.TestCase):
 
     def check(self, platform: str, result: subprocess.CompletedProcess[bytes]) -> bool | None:
         with (
-            mock.patch.object(savefile.sys, "platform", platform),
+            mock.patch("subupdater.savefile.sys.platform", platform),
             mock.patch.object(subprocess, "run", return_value=result) as run,
         ):
             running = savefile.game_running()
@@ -618,7 +788,7 @@ class TestGameRunningPlatforms(unittest.TestCase):
         )
         self.assertTrue(self.check("win32", subprocess.CompletedProcess([], 0, found, b"")))
         self.assertEqual(self.command[0], "tasklist")
-        self.assertFalse(self.check("win32", subprocess.CompletedProcess([], 0, none, b"")))
+        self.assertIs(self.check("win32", subprocess.CompletedProcess([], 0, none, b"")), False)
         self.assertIsNone(self.check("win32", subprocess.CompletedProcess([], 1, b"", b"")))
 
     def test_linux_and_mac(self) -> None:
@@ -626,7 +796,9 @@ class TestGameRunningPlatforms(unittest.TestCase):
             with self.subTest(platform):
                 self.assertTrue(self.check(platform, subprocess.CompletedProcess([], 0, b"", b"")))
                 self.assertEqual(self.command, ["pgrep", "-x", "Barotrauma"])
-                self.assertFalse(self.check(platform, subprocess.CompletedProcess([], 1, b"", b"")))
+                # pgrep exit code 1 means no process matched: not running, not unknown.
+                none_found = subprocess.CompletedProcess([], 1, b"", b"")
+                self.assertIs(self.check(platform, none_found), False)
                 self.assertIsNone(
                     self.check(platform, subprocess.CompletedProcess([], 2, b"", b""))
                 )

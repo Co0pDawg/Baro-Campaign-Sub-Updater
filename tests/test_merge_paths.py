@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 import xml.etree.ElementTree as ET
 
-from subupdater import bases, subxml, validate
+from subupdater import bases, subxml, units, validate
 from subupdater.errors import MergeError
 from subupdater.model import SubModel
 from tests import fixtures as f
@@ -48,6 +48,17 @@ class TestRootAttributes(unittest.TestCase):
             fingerprint(checkval="1", lowfuel="false", initialsuppliesspawned="true"),
             fingerprint(checkval="2", lowfuel="true", initialsuppliesspawned="false", name="Other"),
         )
+
+
+class TestTagsCompareAsASet(unittest.TestCase):
+    """`attr_value` (used by merge and the fingerprint) ignores tag order and empty tags."""
+
+    def test_tags_and_items_order_insensitive(self) -> None:
+        for name in ("Tags", "items"):
+            with self.subTest(name):
+                self.assertEqual(units.attr_value(name, "b,a,,c"), units.attr_value(name, "c,b,a"))
+                self.assertEqual(units.attr_value(name, "b,a"), "a,b")
+        self.assertEqual(units.attr_value("Msg", "b,a"), "b,a")
 
 
 class TestInputIds(unittest.TestCase):

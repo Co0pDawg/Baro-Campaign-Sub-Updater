@@ -262,7 +262,7 @@ class TestApply(_TempDirTest):
     def test_permission_error_on_replace_names_the_backup(self) -> None:
         with (
             mock.patch.object(savefile, "game_running", return_value=False),
-            mock.patch.object(savefile.os, "replace", side_effect=PermissionError("in use")),
+            mock.patch("subupdater.savefile.os.replace", side_effect=PermissionError("in use")),
         ):
             code, err, save, original = self._apply()
         self.assertEqual(code, 1)

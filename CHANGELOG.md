@@ -38,11 +38,12 @@ First release.
 - `--out` and `--report` may not name the save, an input or each other (checked before reading).
 - `--apply` holds a lock file, never overwrites a backup (`-2`, `-3`, ...), stages the stored base
   before replacing the save and moves it in after, and says the save was updated when a later step
-  fails. The stored base records a hash of the campaign it produced and is skipped when the save was
-  restored or replaced.
+  fails. The stored base records a hash of the campaign it produced (a purchased swap counts as the
+  design's original item) and the campaign's design before each update (the last 20), and is
+  skipped when the save was restored from any backup or replaced.
 - The snapshot cache writes blobs and `index.json` atomically, rewrites a damaged blob, rebuilds an
-  unreadable index (keeping it as `index.json.bad-<date_time>`), records `time` and `seq` so equal
-  scores go to the oldest snapshot, lists unreadable `filelist.xml` files and retries them, and with
+  unreadable index (keeping it as `index.json.bad-<date_time>`), records `time` (UTC) and `seq` so
+  equal scores go to the oldest snapshot, lists unreadable `filelist.xml` files and retries them, and with
   `--game-dir` also snapshots the vanilla subs in `Content/Submarines`.
 - Root attribute changes (such as price or description) are reported, counted as design changes and
   part of the design fingerprint. Two-way merges no longer keep a campaign-only item only because a

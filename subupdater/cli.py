@@ -287,6 +287,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
         keys = bases.keys_hash(merged)
         before = bases.fingerprint_hash(m.SubModel.build(campaign))
         changed = before != bases.fingerprint_hash(merged)
+        # A no-op rerun adds nothing, so fingerprints from earlier updates are kept.
         stored_base = savefile.StoredBase(entry.name, new_bytes, keys, before if changed else "")
         backup = savefile.apply(save, original_hash, new_raw, args.assume_closed, stored_base)
         base_file = savefile.stored_base_path(save, entry.name)

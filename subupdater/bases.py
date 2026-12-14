@@ -7,17 +7,21 @@ so a player keeps every version of a sub they ever had. Without `--base`, the
 updater scores each candidate against the campaign (see `score`) and uses the
 best one scoring at least BASE_THRESHOLD; on equal scores the oldest snapshot
 wins. The stored base (written by the last successful `--apply` of exactly that
-design, with the hash of the campaign it produced) is trusted when that hash
-still matches the campaign: scoring at least BASE_THRESHOLD, it wins outright. A
-snapshot whose design is identical to the new one proves nothing on its own (a
-snapshot taken after Steam updated the sub looks just like that), so it is used
-only when a two-way merge of the campaign against the new design makes no
-design changes: the campaign is then already up to date. Otherwise it is ignored.
+design, with the hash of the campaign it produced and the fingerprints of the
+campaign before each update) is trusted when that hash still matches the
+campaign and the campaign is none of those earlier designs: scoring at least
+BASE_THRESHOLD, it wins outright. A snapshot whose design is identical to the
+new one proves nothing on its own (a snapshot taken after Steam updated the sub
+looks just like that), so it is used only when a two-way merge of the campaign
+against the new design makes no design changes: the campaign is then already up
+to date. Otherwise it is ignored.
 
-Snapshot age: each index record has `time` (ISO 8601, seconds) and `seq` (an
-increasing number), and candidates sort by (time, seq). Records written before
-`time` existed have only a `date`; they sort at the start of that day, then by
-digest.
+Snapshot age: each index record has `time` (ISO 8601 in UTC, seconds) and `seq`
+(an increasing number), and candidates sort by (time, seq), comparing times as
+instants, so a daylight-saving change or a time-zone move can't reorder them.
+Older records hold local time with its offset and compare the same way. Records
+written before `time` existed have only a `date`; they sort at the start of that
+day (local time), then by digest.
 """
 
 from __future__ import annotations
@@ -102,7 +106,7 @@ def _sources(data_dir: Path, game_dir: Path | None) -> list[tuple[Path | None, P
 
 
 def _now() -> str:
-    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
 
 
 def _next_seq(index: dict[str, Record]) -> int:
@@ -229,7 +233,9 @@ def _rebuild_index(cache: Path) -> dict[str, Record]:
         found.append((mtime, path.stem, name))
     index: dict[str, Record] = {}
     for seq, (mtime, digest, name) in enumerate(sorted(found), start=1):
-        when = datetime.datetime.fromtimestamp(mtime).astimezone().isoformat(timespec="seconds")
+        when = datetime.datetime.fromtimestamp(mtime, datetime.timezone.utc).isoformat(
+            timespec="seconds"
+        )
         index[digest] = {
             "source": "rebuilt",
             "sub_name": name,
@@ -241,11 +247,34 @@ def _rebuild_index(cache: Path) -> dict[str, Record]:
     return index
 
 
-def _age(digest: str, record: Record) -> tuple[str, int, str]:
+_NO_TIME = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+
+
+def _instant(value: object) -> datetime.datetime:
+    """Return a record's time as an aware datetime (the start of the day for a bare date).
+
+    A time without an offset, or a bare date, is read as local time. A missing or
+    unparsable value sorts first.
+    """
+    if not isinstance(value, str):
+        return _NO_TIME
+    try:
+        when = datetime.datetime.fromisoformat(value)
+    except ValueError:
+        return _NO_TIME
+    if when.tzinfo is None:
+        try:
+            return when.astimezone()
+        except (OverflowError, OSError, ValueError):
+            return _NO_TIME
+    return when
+
+
+def _age(digest: str, record: Record) -> tuple[datetime.datetime, int, str]:
     """Sort key, oldest first: (time, or the bare date of an old record; seq; digest)."""
-    when = record.get("time") or record.get("date") or ""
+    when = _instant(record.get("time") or record.get("date"))
     seq = record.get("seq")
-    return str(when), seq if isinstance(seq, int) else -1, digest
+    return when, seq if isinstance(seq, int) else -1, digest
 
 
 def snapshot_candidates(data_dir: Path, sub_name: str) -> tuple[list[Path], list[str]]:
@@ -265,11 +294,24 @@ def snapshot_candidates(data_dir: Path, sub_name: str) -> tuple[list[Path], list
 
 
 def _score_keys(model: m.SubModel) -> Counter[m.Key]:
+    """Return the keys `score` and `keys_hash` compare (a swapped Item by its original).
+
+    The original is the first `<PreviousSwapState>` (decompiled Barotrauma.Item:
+    `TransferSwapStates` copies the item's recorded states, in order, before
+    adding its own prefab's; `Load` reads them back in document order and `Save`
+    writes them in that order, so the earliest swap's state stays first). An item
+    swapped back to its original has that state removed (`RestorePreviousSwapState`),
+    so it is keyed by a later prefab. A swap between prefabs of different sizes or
+    swap origins also moves the item's rect (`Item.Load` with `pendingswap`). Either
+    way its key then differs, which only makes the stored base or a snapshot look
+    less like the campaign (a skipped stored base, never a wrong one).
+    """
     keys: Counter[m.Key] = Counter()
     for eid in model.ids_of(m.DESIGN, m.BOX):
         el = model.by_id[eid]
         if el.tag != "Item" or not m.is_attachable(el):
-            keys[m.entity_key(el)] += 1
+            original = m.swap_identifiers(el)[:1]
+            keys[m.entity_key(el, original[0] if original else None)] += 1
     return keys
 
 
@@ -286,9 +328,10 @@ def keys_hash(model: m.SubModel) -> str:
 def fingerprint_hash(model: m.SubModel) -> str:
     """Return the sha256 of a sub's design fingerprint (layout, settings and wiring).
 
-    Stored beside the stored base as the campaign's fingerprint before `--apply`,
-    so a save restored from its backup is recognised even when the update
-    changed only settings (which `keys_hash` does not cover).
+    Stored beside the stored base, one per `--apply` that changed the design, as
+    the campaign's fingerprint before it, so a save restored from any of its
+    backups is recognised even when the update changed only settings (which
+    `keys_hash` does not cover).
     """
     lines = sorted(f"{key!r}\x00{count}" for key, count in design_fingerprint(model).items())
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
@@ -363,7 +406,7 @@ def _stored_choice(
     if not _applied_to(stored, camp_model):
         return (
             f"skipped stored base {stored}: the campaign no longer matches what was applied "
-            "(save restored or replaced?)"
+            "(save restored or replaced, or its layout changed)"
         )
     cand = m.SubModel.build(root)
     value = score(camp_model, cand)
@@ -381,16 +424,18 @@ def _stored_choice(
 
 
 def _applied_to(stored: Path, camp_model: m.SubModel) -> bool:
-    """Return True when the stored base's `<entry>.json` names this campaign's keys hash."""
+    """Return True when the stored base's `<entry>.json` fits this campaign.
+
+    It must name this campaign's keys hash, and the campaign's fingerprint must
+    not be one recorded from before an update (a save restored from a backup).
+    """
     try:
         meta = json.loads(savefile.stored_meta_path(stored).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     if not isinstance(meta, dict) or meta.get("campaign_keys_sha256") != keys_hash(camp_model):
         return False
-    before = meta.get("pre_update_fingerprint_sha256")
-    # Still the design from before the update: the save was restored from its backup.
-    return not (isinstance(before, str) and before and before == fingerprint_hash(camp_model))
+    return fingerprint_hash(camp_model) not in savefile.pre_update_fingerprints(meta)
 
 
 def choose_base(

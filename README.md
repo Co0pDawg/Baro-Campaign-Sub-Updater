@@ -117,15 +117,17 @@ Most players have no base: Steam replaces the Workshop copy when the sub updates
    `LocalMods` and the vanilla subs in `Content/Submarines`) into `SubUpdater/snapshots/` in the
    game data folder (the folder in "Where saves live" above; `--data-dir <folder>` picks another,
    and `update` and `merge` take the same `--data-dir`), with an `index.json` saying where and
-   when each came from. It's cheap, and it keeps every version you ever had. A damaged snapshot is
-   rewritten, and an unreadable `index.json` is kept as `index.json.bad-<date_time>` and rebuilt
-   from the cached subs.
+   when (in UTC) each came from. It's cheap, and it keeps every version you ever had. A damaged
+   snapshot is rewritten, and an unreadable `index.json` is kept as `index.json.bad-<date_time>`
+   and rebuilt from the cached subs.
 2. **The stored base.** After a successful `--apply`, the tool stores the new design as
    `<stem>.subupdater/<sub>.sub`, so the next update has a base. Beside it, `<sub>.sub.json`
    records the campaign it produced; if you restore or replace the save, the campaign no longer
    matches and the stored base is skipped ("skipped stored base ...: the campaign no longer
-   matches what was applied"). It also records the campaign's design from before the update, so a
-   save restored from its backup is caught even when the update changed only settings.
+   matches what was applied"). It also records the campaign's design from before each update that
+   changed it (the last 20), so a save restored from any of its backups is caught even when the
+   update changed only settings. An item you bought a swap for is compared by the design's
+   original item identifier.
 3. **Automatic choice.** Without `--base`, the tool scores the stored base and the snapshots of the
    same sub by how closely each matches your campaign's design (the lower of the share of the
    campaign found in it and the share of it found in the campaign, leaving out attachable items).
