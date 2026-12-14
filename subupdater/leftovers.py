@@ -1,8 +1,10 @@
 """Put campaign cargo that lost its place into crates at the cargo spawn.
 
-Cargo whose container is gone, and loose cargo that was inside a campaign hull
-but is inside no output hull, goes into `metalcrate` items (the vanilla crate:
-20 slots, stacks of up to 32) at the campaign's `spawn="Cargo"` WayPoint.
+Cargo whose container is gone, loose cargo that was inside a campaign hull but
+is inside no output hull, and loose cargo whose position can't be read go into
+`metalcrate` items (the vanilla crate: 20 slots, stacks of up to 32) at the
+output's `spawn="Cargo"` WayPoint (new owns waypoints), else the campaign's,
+else the first output hull's centre, else (0, 0) with a report warning.
 Without game data v1 cannot tell which items fit a crate, so every leftover
 goes in one.
 """
@@ -70,6 +72,11 @@ def place(
         stack.append(oid)
     template = _template(campaign, new)
     pos = _cargo_position(campaign, out)
+    if pos is None:
+        pos = (0.0, 0.0)
+        report.warnings.append(
+            "no cargo spawn waypoint or readable hull: leftover crates placed at (0, 0)"
+        )
     crate_ids: list[int] = []
     for start in range(0, len(stacks), CRATE_SLOTS):
         slots = stacks[start : start + CRATE_SLOTS]
@@ -87,7 +94,7 @@ def place(
         container.set("contained", subxml.format_contained(padded))
         for slot in slots:
             for oid in slot:
-                _move_to(by_id[oid], cx, cy)
+                _move_to(by_id[oid], cx, cy, (w, h))
         out.append(crate)
         crate_ids.append(crate_id)
     report.crates = len(crate_ids)
@@ -120,6 +127,7 @@ def _orphans(out: ET.Element, by_id: dict[int, ET.Element], campaign: m.SubModel
         elif kind == m.LOOSE:
             pos = subxml.centre_of(campaign.by_id[cid])
             if pos is None:
+                orphans.append(cid)  # nowhere to put it back: crate it
                 continue
             was_inside = any(subxml.rect_contains(r, pos) for r in camp_hulls)
             now_inside = any(subxml.rect_contains(r, pos) for r in out_hulls)
@@ -146,22 +154,23 @@ def _template(campaign: m.SubModel, new: m.SubModel) -> ET.Element:
     return ET.fromstring(CRATE_TEMPLATE)
 
 
-def _cargo_position(campaign: m.SubModel, out: ET.Element) -> tuple[float, float]:
-    for eid in campaign.order:
-        el = campaign.by_id[eid]
-        if el.tag == "WayPoint" and el.get("spawn") == "Cargo":
-            pos = subxml.centre_of(el)
-            if pos is not None:
-                return pos
+def _cargo_position(campaign: m.SubModel, out: ET.Element) -> tuple[float, float] | None:
+    """Return the Cargo waypoint (output, then campaign), else the first output hull centre."""
+    campaign_els = [campaign.by_id[eid] for eid in campaign.order]
+    for els in (list(out), campaign_els):
+        for el in els:
+            if el.tag == "WayPoint" and el.get("spawn") == "Cargo":
+                return subxml.centre_of(el)
     for hull in out:
         if hull.tag == "Hull":
             pos = subxml.centre_of(hull)
             if pos is not None:
                 return pos
-    return 0.0, 0.0
+    return None
 
 
-def _move_to(item: ET.Element, cx: float, cy: float) -> None:
+def _move_to(item: ET.Element, cx: float, cy: float, crate_size: tuple[int, int]) -> None:
+    """Put an item at the crate's position, keeping its size (or the crate's when unreadable)."""
     rect = subxml.rect_of(item)
-    w, h = (rect[2], rect[3]) if rect else (0, 0)
+    w, h = (rect[2], rect[3]) if rect else crate_size
     item.set("rect", f"{round(cx - w / 2)},{round(cy + h / 2)},{w},{h}")

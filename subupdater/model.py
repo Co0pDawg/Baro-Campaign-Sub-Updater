@@ -22,6 +22,7 @@ from __future__ import annotations
 import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import dataclass, field
+from typing import Final, Literal
 
 from subupdater import subxml
 
@@ -41,14 +42,15 @@ PICKABLE_COMPONENTS = frozenset(
     }
 )
 
-DESIGN = "design"
-WIRE = "wire"
-BOX = "box"
-INTERNAL = "internal"
-LOOSE = "loose"
-CONTAINED = "contained"
-DESIGN_KINDS = frozenset({DESIGN, WIRE, BOX, INTERNAL})
-CARGO_KINDS = frozenset({LOOSE, CONTAINED})
+Kind = Literal["design", "wire", "box", "internal", "loose", "contained"]
+DESIGN: Final = "design"
+WIRE: Final = "wire"
+BOX: Final = "box"
+INTERNAL: Final = "internal"
+LOOSE: Final = "loose"
+CONTAINED: Final = "contained"
+DESIGN_KINDS: frozenset[Kind] = frozenset({DESIGN, WIRE, BOX, INTERNAL})
+CARGO_KINDS: frozenset[Kind] = frozenset({LOOSE, CONTAINED})
 
 Key = tuple[str, ...]
 
@@ -125,7 +127,7 @@ class SubModel:
     root: ET.Element
     by_id: dict[int, ET.Element] = field(default_factory=dict)
     order: list[int] = field(default_factory=list)
-    kind: dict[int, str] = field(default_factory=dict)
+    kind: dict[int, Kind] = field(default_factory=dict)
     box_of: dict[int, int] = field(default_factory=dict)
     container_of: dict[int, int] = field(default_factory=dict)
     wire_ends: dict[int, list[tuple[int, str]]] = field(default_factory=dict)
@@ -192,7 +194,7 @@ class SubModel:
         """Return True when the entity is cargo."""
         return self.kind.get(eid) in CARGO_KINDS
 
-    def ids_of(self, *kinds: str) -> list[int]:
+    def ids_of(self, *kinds: Kind) -> list[int]:
         """Return the IDs of entities of the given kinds, in document order."""
         wanted = set(kinds)
         return [eid for eid in self.order if self.kind[eid] in wanted]

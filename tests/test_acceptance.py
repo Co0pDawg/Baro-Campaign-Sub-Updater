@@ -204,6 +204,8 @@ class TestAcceptance(unittest.TestCase):
         print(f"soft-state designer changes not in the result: {sum(missed_soft.values())}")
         for name, n in missed_soft.most_common():
             print(f"    {name} x{n}")
+        # Soft state may keep the campaign's value (two-way); every other designer change applies.
+        self.assertEqual(missed, Counter(), f"{label}: designer changes missed")
         camp_model = m.SubModel.build(campaign)
         camp_cargo = camp_model.cargo_identifiers()
         res_model = m.SubModel.build(result)

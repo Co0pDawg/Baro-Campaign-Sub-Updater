@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 
 from subupdater import model as m
 from subupdater import subxml
+from subupdater.errors import MergeError
 from subupdater.state import is_state_attribute, is_state_child
 
 Canon = tuple[object, ...]
@@ -19,7 +20,8 @@ Canon = tuple[object, ...]
 _IGNORED = frozenset({"ID", "rect", "linked"})
 
 
-def _attr_value(name: str, value: str) -> str:
+def attr_value(name: str, value: str) -> str:
+    """Return an attribute value in comparable form (`Tags` and `items` as a sorted set)."""
     if name in ("Tags", "items"):
         # The game re-orders tags when it saves; the set is what matters.
         return ",".join(sorted(t for t in value.split(",") if t))
@@ -38,7 +40,7 @@ def canonical(el: ET.Element, skip_children: frozenset[str] = frozenset()) -> Ca
     """
     attrs = tuple(
         sorted(
-            (k, _attr_value(k, v))
+            (k, attr_value(k, v))
             for k, v in el.attrib.items()
             if k not in _IGNORED
             and not is_state_attribute(el.tag, k)
@@ -62,14 +64,23 @@ def component_items(model: m.SubModel, box_id: int) -> list[int | None]:
 
     Returns:
         One entry per Component; None when its backing item is missing.
+
+    Raises:
+        MergeError: A Component's `backingitemid` is not two integers.
     """
     box = model.by_id[box_id].find("CircuitBox")
     containers = model.internals(box_id)
     slots = containers[0] if containers else []
     result: list[int | None] = []
     for comp in box.findall("Component") if box is not None else []:
-        parts = comp.get("backingitemid", "").split(",")
-        slot, stack = (subxml.to_int(p) for p in parts) if len(parts) == 2 else (-1, -1)
+        value = comp.get("backingitemid", "")
+        try:
+            slot, stack = (int(part) for part in value.split(","))
+        except ValueError as err:
+            raise MergeError(
+                f"circuit box {m.key_text(model.by_id[box_id])}: component {comp.get('id')!r} "
+                f"has a malformed backingitemid {value!r} (expected 'slot,stack')"
+            ) from err
         if 0 <= slot < len(slots) and 0 <= stack < len(slots[slot]):
             result.append(slots[slot][stack])
         else:

@@ -17,7 +17,6 @@ class Matching:
     a_to_b: dict[int, int] = field(default_factory=dict)
     b_to_a: dict[int, int] = field(default_factory=dict)
     count_diffs: list[tuple[str, int, int]] = field(default_factory=list)
-    swapped: list[int] = field(default_factory=list)
 
     def pair(self, a_id: int, b_id: int) -> None:
         """Record that a_id in `a` and b_id in `b` are the same entity."""
@@ -102,7 +101,6 @@ def _match_swaps(
                 if free:
                     if a_side:
                         result.pair(sid, free[0])
-                        result.swapped.append(sid)
                     else:
                         result.pair(free[0], sid)
                     break

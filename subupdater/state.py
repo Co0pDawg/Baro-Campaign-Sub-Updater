@@ -1,9 +1,12 @@
 """Campaign state the merge always keeps from the campaign copy.
 
 Derived from comparing a designer copy of a sub with a campaign copy of the same
-sub, attribute by attribute (research notes, Q7): these values change while the
-sub is played (damage, upgrades, water, power, switches, swaps), so a design
-update must never overwrite them.
+sub, attribute by attribute: entities paired by (tag, identifier, rect) or
+WayPoint position, unique on both sides (about 1800 pairs). These values
+differed only because the sub was played (damage and upgrade effects on items
+and walls, hull water and oxygen, container contents, power and switch states,
+reactor runtime values, swaps), plus the reactor and Powered properties the
+game saves as runtime state, so a design update must never overwrite them.
 
 `SOFT_STATE` holds values that play or signals change but a designer also sets:
 three-way takes new's value when the designer changed it (new differs from

@@ -39,9 +39,10 @@ SAME_SUB_SHARE = 0.5
 class MergeOptions:
     """Switches that change the merge."""
 
+    # Drop every unmatched campaign design item and campaign-only wire, both modes.
     drop_unmatched: bool = False
-    base_note: str = ""
-    keep_player_wires: bool = False  # two-way: keep every campaign-only wire whose ends survive
+    # Two-way: keep every campaign-only wire with at least one surviving end.
+    keep_player_wires: bool = False
     force: bool = False  # skip the wrong-sub check
 
 
@@ -94,11 +95,36 @@ def merge(
         The merged root, its report and the leftover crate IDs.
 
     Raises:
-        MergeError: An input embeds a LinkedSubmarine, IDs run out, or the
-            result fails validation.
+        MergeError: An input has duplicate, missing or zero entity IDs, an input
+            embeds a LinkedSubmarine, the new sub doesn't look like the
+            campaign's (unless forced), IDs run out, or the result fails
+            validation.
     """
     opts = options or MergeOptions()
+    for name, root in (("campaign", campaign), ("new", new), ("base", base)):
+        if root is not None:
+            _check_input_ids(name, root)
     return _Merger(campaign, new, base, opts).run()
+
+
+_ID_TAGS = frozenset({"Item", "Structure", "Hull", "Gap", "WayPoint"})
+
+
+def _check_input_ids(name: str, root: ET.Element) -> None:
+    """Refuse an input whose entities share an ID or lack one (or have ID 0)."""
+    users: dict[int, list[ET.Element]] = {}
+    for el in root:
+        if el.tag in _ID_TAGS:
+            users.setdefault(subxml.entity_id(el), []).append(el)
+    problems = [f"no ID: {m.key_text(el)}" for el in users.get(0, [])] + [
+        f"ID {eid} on " + "; ".join(m.key_text(el) for el in els)
+        for eid, els in users.items()
+        if eid != 0 and len(els) > 1
+    ]
+    if problems:
+        shown = "\n  ".join(problems[:20])
+        more = f"\n  ... and {len(problems) - 20} more" if len(problems) > 20 else ""
+        raise MergeError(f"the {name} sub has duplicate or missing entity IDs:\n  {shown}{more}")
 
 
 class _Merger:
@@ -119,9 +145,7 @@ class _Merger:
                     "v1 cannot merge subs with linked submarines"
                 )
         self.opts = options
-        self.report = Report(
-            mode="three-way" if self.b is not None else "two-way", base_note=options.base_note
-        )
+        self.report = Report(mode="three-way" if self.b is not None else "two-way")
         self.plan = _Plan()
         self.id_map: dict[int, int] = {}
         self.campaign_only_kept: set[int] = set()
@@ -373,10 +397,14 @@ class _Merger:
 
         A reference is `linked`, a ConnectionPanel link or a container's
         `contained`. This keeps items a machine spawns during play (linked from
-        the machine) without naming any item.
+        the machine) without naming any item. References from map structure
+        (WayPoint `ladders`, `linkedto`, `gap`, map `linked`) don't count: new
+        owns map structure and rewrites those references from its own.
         """
         referrers: dict[int, list[int]] = {}
         for eid in self.c.order:
+            if self._cel(eid).tag in MAP_TAGS:
+                continue
             for _, ref in subxml.iter_refs(self._cel(eid)):
                 referrers.setdefault(ref, []).append(eid)
         pending = set(candidates)
@@ -443,6 +471,10 @@ class _Merger:
         c_items = units.component_items(self.c, cid)
         n_items = units.component_items(self.n, nid)
         if len(c_items) != len(n_items):
+            self.report.warnings.append(
+                f"box {m.key_text(self._cel(cid))}: component count differs (campaign "
+                f"{len(c_items)}, new {len(n_items)}); designer component settings not applied"
+            )
             return
         b_items: list[int | None] = []
         if self.b is not None and bid is not None:
@@ -867,6 +899,7 @@ class _Merger:
             subxml.map_refs(el, mapper)
 
     def _merge_root(self, out: ET.Element) -> None:
+        """Take new's root attributes, except the root state, and report the changes."""
         attrs = dict(self.n.root.attrib)
         for name in ROOT_STATE_ATTRIBUTES:
             if name in self.c.root.attrib:
@@ -880,6 +913,12 @@ class _Merger:
                 f"new design is named {self.n.root.get('name')!r}; kept the campaign's name "
                 f"{self.c.root.get('name')!r} so the save still finds the sub"
             )
+        camp = self.c.root.attrib
+        for name in list(camp) + [k for k in attrs if k not in camp]:
+            if name not in ROOT_STATE_ATTRIBUTES and camp.get(name) != attrs.get(name):
+                self.report.attribute_changes.append(
+                    f"Submarine {name}: {camp.get(name)!r} -> {attrs.get(name)!r}"
+                )
         out.attrib.clear()
         out.attrib.update(attrs)
 
@@ -914,9 +953,7 @@ def _tag_list(value: str | None) -> list[str]:
 def _same_value(name: str, a: str | None, b: str | None) -> bool:
     if a is None or b is None:
         return a is b
-    if name in ("Tags", "items"):
-        return sorted(a.split(",")) == sorted(b.split(","))
-    return a == b
+    return units.attr_value(name, a) == units.attr_value(name, b)
 
 
 def _keyed_children(el: ET.Element) -> dict[tuple[str, object], ET.Element]:
